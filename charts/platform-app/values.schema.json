@@ -1,0 +1,143 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "platform-app Library Chart Values Schema",
+  "type": "object",
+  "required": [
+    "environment",
+    "securityContext",
+    "auth",
+    "redis"
+  ],
+  "not": {
+    "required": ["envFrom"]
+  },
+  "properties": {
+    "environment": {
+      "type": "string",
+      "enum": ["development", "staging", "production"]
+    },
+    "auth": {
+      "type": "object",
+      "required": ["enableMockAuth"],
+      "properties": {
+        "enableMockAuth": { "type": "boolean" },
+        "tenantId": { "type": "string" },
+        "clientId": { "type": "string" },
+        "apiAudience": { "type": "string" }
+      }
+    },
+    "securityContext": {
+      "type": "object",
+      "required": [
+        "runAsNonRoot",
+        "runAsUser",
+        "allowPrivilegeEscalation",
+        "readOnlyRootFilesystem"
+      ],
+      "properties": {
+        "runAsNonRoot": { "const": true },
+        "runAsUser": { "type": "integer", "minimum": 1000 },
+        "runAsGroup": { "type": "integer", "minimum": 1000 },
+        "fsGroup": { "type": "integer", "minimum": 1000 },
+        "allowPrivilegeEscalation": { "const": false },
+        "readOnlyRootFilesystem": { "const": true },
+        "capabilities": {
+          "type": "object",
+          "required": ["drop"],
+          "properties": {
+            "drop": {
+              "type": "array",
+              "contains": { "const": "ALL" }
+            }
+          }
+        }
+      }
+    },
+    "redis": {
+      "type": "object",
+      "required": ["tls", "auth", "persistence"],
+      "properties": {
+        "tls": {
+          "type": "object",
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
+        "auth": {
+          "type": "object",
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "const": true },
+            "existingSecret": { "type": "string", "minLength": 1 },
+            "existingSecretKey": { "type": "string", "minLength": 1 }
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "required": ["appendonly"],
+          "properties": {
+            "appendonly": { "const": true },
+            "size": { "type": "string" }
+          }
+        }
+      }
+    },
+    "syncWorker": {
+      "type": "object",
+      "required": ["replicas"],
+      "not": {
+        "required": ["envFrom"]
+      },
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "const": 1 }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "privateCidrs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "stickySession": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "cookieName": { "type": "string" }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "environment": { "const": "production" }
+        },
+        "required": ["environment"]
+      },
+      "then": {
+        "properties": {
+          "auth": {
+            "properties": {
+              "enableMockAuth": { "const": false }
+            }
+          },
+          "redis": {
+            "properties": {
+              "tls": {
+                "properties": {
+                  "enabled": { "const": true }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

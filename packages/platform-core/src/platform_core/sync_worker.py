@@ -1,0 +1,441 @@
+"""Platform Sync Worker: Redis Stream consumer -> Warehouse Sink -> DLQ -> RO DuckDB snapshot rebuild."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+
+from platform_core.db import ReadOnlyDuckDBManager, build_snapshot_db
+from platform_core.outbox import DEFAULT_STREAM_NAME, WriteBehindStore, utc_now_iso
+from platform_core.redis_client import RedisClient, ResponseError
+
+logger = logging.getLogger("platform_core.sync_worker")
+
+IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+DEFAULT_DLQ_STREAM = "stream:pending_sync:dlq"
+
+
+def validate_identifier(name: str, *, kind: str = "identifier") -> str:
+    """Strictly whitelist SQL identifiers matching ``^[a-zA-Z_][a-zA-Z0-9_]*$``."""
+    if not isinstance(name, str) or not IDENT_RE.fullmatch(name):
+        raise ValueError(f"Unsafe SQL {kind} rejected: {name!r}")
+    return name
+
+
+@dataclass(frozen=True)
+class SyncOperation:
+    """Normalized mutation event read from ``stream:pending_sync``."""
+
+    stream_id: str
+    op: str  # "upsert" | "delete"
+    table: str
+    pk_field: str
+    pk_value: str
+    payload: dict[str, Any]
+    updated_at: str
+    actor: str = ""
+    correlation_id: str = ""
+    attempts: int = 0
+
+
+@dataclass(frozen=True)
+class DrainResult:
+    """Outcome summary from a single ``drain_once()`` pass."""
+
+    acked: int = 0
+    retried: int = 0
+    dlq: int = 0
+    acked_ids: tuple[str, ...] = ()
+    dlq_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SnapshotRebuildResult:
+    """Outcome summary from ``rebuild_ro_snapshot()``."""
+
+    snapshot_path: str
+    watermark_iso: str
+    table_counts: dict[str, int]
+    pruned_counts: dict[str, int]
+
+
+@runtime_checkable
+class WarehouseSink(Protocol):
+    """Pluggable durable warehouse sink for idempotent MERGE/DELETE and snapshot pulls."""
+
+    def apply_batch(self, operations: Sequence[SyncOperation]) -> None: ...
+    def fetch_table_rows(self, table: str) -> list[dict[str, Any]]: ...
+
+
+class InMemoryWarehouseSink:
+    """Deterministic in-memory warehouse sink for unit and multi-replica integration tests."""
+
+    def __init__(
+        self,
+        *,
+        initial_tables: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        fail_pks: set[str] | None = None,
+        fail_next_n: int = 0,
+    ) -> None:
+        self.tables: dict[str, dict[str, dict[str, Any]]] = {}
+        self.fail_pks: set[str] = set(fail_pks or ())
+        self.fail_next_n = fail_next_n
+        self.applied_batches: list[list[str]] = []
+        if initial_tables:
+            for table, rows in initial_tables.items():
+                validate_identifier(table, kind="table")
+                bucket = self.tables.setdefault(table, {})
+                for row in rows:
+                    pk_key = "id" if "id" in row else next(iter(row.keys()))
+                    bucket[str(row[pk_key])] = dict(row)
+
+    def apply_batch(self, operations: Sequence[SyncOperation]) -> None:
+        if self.fail_next_n > 0:
+            self.fail_next_n -= 1
+            raise RuntimeError("Simulated transient warehouse failure")
+
+        for op in operations:
+            validate_identifier(op.table, kind="table")
+            validate_identifier(op.pk_field, kind="column")
+            if op.pk_value in self.fail_pks:
+                raise RuntimeError(f"Simulated poison row failure for pk={op.pk_value}")
+
+        batch_ids: list[str] = []
+        for op in operations:
+            bucket = self.tables.setdefault(op.table, {})
+            if op.op == "delete":
+                bucket.pop(op.pk_value, None)
+            elif op.op == "upsert":
+                bucket[op.pk_value] = dict(op.payload)
+            else:
+                raise ValueError(f"Unsupported sync operation: {op.op!r}")
+            batch_ids.append(op.stream_id)
+        self.applied_batches.append(batch_ids)
+
+    def fetch_table_rows(self, table: str) -> list[dict[str, Any]]:
+        validate_identifier(table, kind="table")
+        bucket = self.tables.get(table, {})
+        return [dict(row) for row in bucket.values()]
+
+
+class DatabricksSQLWarehouseSink:
+    """Durable Databricks SQL Warehouse sink using strict identifier whitelisting & parameterized SQL."""
+
+    def __init__(
+        self,
+        *,
+        catalog: str,
+        schema: str,
+        server_hostname: str = "",
+        http_path: str = "",
+        access_token: str = "",
+        connection_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.catalog = validate_identifier(catalog, kind="catalog")
+        self.schema = validate_identifier(schema, kind="schema")
+        self.server_hostname = server_hostname
+        self.http_path = http_path
+        self.access_token = access_token
+        self._connection_factory = connection_factory
+
+    def _fq_table(self, table: str) -> str:
+        t = validate_identifier(table, kind="table")
+        return f"`{self.catalog}`.`{self.schema}`.`{t}`"
+
+    def _get_connection(self) -> Any:
+        if self._connection_factory is not None:
+            return self._connection_factory()
+        from databricks import sql as databricks_sql  # type: ignore[import-untyped]
+
+        return databricks_sql.connect(
+            server_hostname=self.server_hostname,
+            http_path=self.http_path,
+            access_token=self.access_token,
+        )
+
+    def build_merge_sql(
+        self,
+        table: str,
+        pk_field: str,
+        payload: Mapping[str, Any],
+    ) -> tuple[str, list[Any]]:
+        """Build a strictly whitelisted, parameterized ``MERGE INTO`` statement."""
+        fq_table = self._fq_table(table)
+        pk = validate_identifier(pk_field, kind="column")
+        cols = [validate_identifier(c, kind="column") for c in payload.keys()]
+        if pk not in cols:
+            cols.insert(0, pk)
+
+        select_exprs = ", ".join(f"? AS `{c}`" for c in cols)
+        non_pk_cols = [c for c in cols if c != pk]
+        if non_pk_cols:
+            update_clause = ", ".join(f"target.`{c}` = source.`{c}`" for c in non_pk_cols)
+            matched_sql = f"WHEN MATCHED THEN UPDATE SET {update_clause} "
+        else:
+            matched_sql = ""
+        insert_cols = ", ".join(f"`{c}`" for c in cols)
+        insert_vals = ", ".join(f"source.`{c}`" for c in cols)
+
+        sql = (
+            f"MERGE INTO {fq_table} AS target "
+            f"USING (SELECT {select_exprs}) AS source "
+            f"ON target.`{pk}` = source.`{pk}` "
+            f"{matched_sql}"
+            f"WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_vals})"
+        )
+        params = [payload.get(c) for c in cols]
+        return sql, params
+
+    def build_delete_sql(self, table: str, pk_field: str, pk_value: Any) -> tuple[str, list[Any]]:
+        """Build a strictly whitelisted, parameterized ``DELETE FROM`` statement."""
+        fq_table = self._fq_table(table)
+        pk = validate_identifier(pk_field, kind="column")
+        sql = f"DELETE FROM {fq_table} WHERE `{pk}` = ?"
+        return sql, [pk_value]
+
+    def apply_batch(self, operations: Sequence[SyncOperation]) -> None:
+        if not operations:
+            return
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                for op in operations:
+                    if op.op == "upsert":
+                        sql, params = self.build_merge_sql(
+                            op.table, op.pk_field, op.payload
+                        )
+                    elif op.op == "delete":
+                        pk_raw = op.payload.get(op.pk_field, op.pk_value)
+                        sql, params = self.build_delete_sql(op.table, op.pk_field, pk_raw)
+                    else:
+                        raise ValueError(f"Unsupported sync operation: {op.op!r}")
+                    cursor.execute(sql, params)
+            if hasattr(conn, "commit"):
+                conn.commit()
+        finally:
+            conn.close()
+
+    def fetch_table_rows(self, table: str) -> list[dict[str, Any]]:
+        fq_table = self._fq_table(table)
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(f"SELECT * FROM {fq_table}")
+                cols = [desc[0] for desc in (cursor.description or ())]
+                return [dict(zip(cols, row)) for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
+
+class PlatformSyncWorker:
+    """Consumes ``stream:pending_sync`` via Consumer Group, writes to WarehouseSink, and rebuilds RO DuckDB."""
+
+    def __init__(
+        self,
+        *,
+        redis_client: RedisClient,
+        sink: WarehouseSink,
+        outbox: WriteBehindStore | None = None,
+        stream_name: str = DEFAULT_STREAM_NAME,
+        dlq_stream: str = DEFAULT_DLQ_STREAM,
+        group_name: str = "platform-sync-workers",
+        consumer_name: str = "sync-worker-1",
+        max_attempts: int = 3,
+    ) -> None:
+        self.redis = redis_client
+        self.sink = sink
+        self.outbox = outbox or WriteBehindStore(redis_client, stream_name=stream_name)
+        self.stream_name = stream_name
+        self.dlq_stream = dlq_stream
+        self.group_name = group_name
+        self.consumer_name = consumer_name
+        self.max_attempts = max(1, max_attempts)
+        self._attempts_hash = f"{self.stream_name}:attempts:{self.group_name}"
+
+    def ensure_consumer_group(self) -> None:
+        """Idempotently ensure the Redis Stream consumer group exists."""
+        try:
+            self.redis.xgroup_create(
+                self.stream_name,
+                self.group_name,
+                id="0",
+                mkstream=True,
+            )
+        except ResponseError as exc:
+            if "BUSYGROUP" not in str(exc):
+                raise
+
+    @staticmethod
+    def _parse_entry(stream_id: str, fields: Mapping[str, str]) -> SyncOperation:
+        payload_raw = fields.get("payload_json", "{}")
+        payload = json.loads(payload_raw) if payload_raw else {}
+        return SyncOperation(
+            stream_id=stream_id,
+            op=str(fields.get("op") or "upsert"),
+            table=str(fields["table"]),
+            pk_field=str(fields["pk_field"]),
+            pk_value=str(fields["pk_value"]),
+            payload=payload if isinstance(payload, dict) else {},
+            updated_at=str(fields.get("updated_at") or ""),
+            actor=str(fields.get("actor") or ""),
+            correlation_id=str(fields.get("correlation_id") or ""),
+            attempts=int(fields.get("attempts") or 0),
+        )
+
+    def _read_entries(self, count: int) -> list[tuple[str, dict[str, str]]]:
+        """Read pending entries first (``0``), then new entries (``>``), up to ``count``."""
+        collected: list[tuple[str, dict[str, str]]] = []
+        pending_batches = self.redis.xreadgroup(
+            self.group_name,
+            self.consumer_name,
+            {self.stream_name: "0"},
+            count=count,
+        )
+        for _sname, entries in pending_batches:
+            collected.extend(entries)
+
+        remaining = count - len(collected)
+        if remaining > 0:
+            new_batches = self.redis.xreadgroup(
+                self.group_name,
+                self.consumer_name,
+                {self.stream_name: ">"},
+                count=remaining,
+            )
+            for _sname, entries in new_batches:
+                collected.extend(entries)
+        return collected
+
+    def _handle_failed_op(
+        self,
+        op: SyncOperation,
+        raw_fields: dict[str, str],
+        exc: Exception,
+    ) -> bool:
+        """Record attempt; return True if moved to DLQ (and ACKed), False if kept for retry."""
+        prev = self.redis.hget(self._attempts_hash, op.stream_id)
+        attempts = (int(prev) if prev is not None else op.attempts) + 1
+        if attempts >= self.max_attempts:
+            dlq_fields = {
+                **raw_fields,
+                "source_stream_id": op.stream_id,
+                "attempts": str(attempts),
+                "error": str(exc)[:500],
+                "failed_at": utc_now_iso(),
+            }
+            with self.redis.pipeline(transaction=True) as pipe:
+                pipe.xadd(self.dlq_stream, dlq_fields)
+                pipe.hdel(self._attempts_hash, op.stream_id)
+                pipe.xack(self.stream_name, self.group_name, op.stream_id)
+                pipe.execute()
+            return True
+
+        self.redis.hset(self._attempts_hash, op.stream_id, str(attempts))
+        return False
+
+    def drain_once(self, count: int = 50) -> DrainResult:
+        """Consume up to ``count`` events, commit to warehouse, XACK only after commit, retry/DLQ failures."""
+        self.ensure_consumer_group()
+        raw_entries = self._read_entries(count)
+        if not raw_entries:
+            return DrainResult()
+
+        ops: list[SyncOperation] = []
+        raw_by_id: dict[str, dict[str, str]] = {}
+        for stream_id, fields in raw_entries:
+            raw_by_id[stream_id] = dict(fields)
+            ops.append(self._parse_entry(stream_id, fields))
+
+        acked_ids: list[str] = []
+        dlq_ids: list[str] = []
+        retried = 0
+
+        try:
+            self.sink.apply_batch(ops)
+            stream_ids = [op.stream_id for op in ops]
+            self.redis.xack(self.stream_name, self.group_name, *stream_ids)
+            if stream_ids:
+                self.redis.hdel(self._attempts_hash, *stream_ids)
+            acked_ids.extend(stream_ids)
+        except Exception:
+            # Isolate failing / poison operations individually so healthy operations still commit.
+            for op in ops:
+                try:
+                    self.sink.apply_batch([op])
+                    self.redis.xack(self.stream_name, self.group_name, op.stream_id)
+                    self.redis.hdel(self._attempts_hash, op.stream_id)
+                    acked_ids.append(op.stream_id)
+                except Exception as item_exc:
+                    moved = self._handle_failed_op(op, raw_by_id[op.stream_id], item_exc)
+                    if moved:
+                        dlq_ids.append(op.stream_id)
+                    else:
+                        retried += 1
+
+        return DrainResult(
+            acked=len(acked_ids),
+            retried=retried,
+            dlq=len(dlq_ids),
+            acked_ids=tuple(acked_ids),
+            dlq_ids=tuple(dlq_ids),
+        )
+
+    def inspect_dlq(self, count: int = 100) -> list[dict[str, Any]]:
+        """Inspect dead-lettered events in ``stream:pending_sync:dlq``."""
+        entries = self.redis.xrange(self.dlq_stream, count=count)
+        out: list[dict[str, Any]] = []
+        for dlq_id, fields in entries:
+            out.append({"dlq_id": dlq_id, **fields})
+        return out
+
+    def rebuild_ro_snapshot(
+        self,
+        snapshot_path: str | Path,
+        tables: Sequence[str],
+        *,
+        duckdb_manager: ReadOnlyDuckDBManager | None = None,
+        watermark_iso: str | None = None,
+    ) -> SnapshotRebuildResult:
+        """Pull durable tables from warehouse -> write RO DuckDB snapshot -> swap -> prune Redis overlays."""
+        resolved_watermark = watermark_iso or utc_now_iso()
+        tables_data: dict[str, list[dict[str, Any]]] = {}
+        table_counts: dict[str, int] = {}
+
+        for table in tables:
+            validate_identifier(table, kind="table")
+            rows = self.sink.fetch_table_rows(table)
+            tables_data[table] = rows
+            table_counts[table] = len(rows)
+
+        built_path = build_snapshot_db(snapshot_path, tables_data, resolved_watermark)
+        if duckdb_manager is not None:
+            duckdb_manager.swap_snapshot(built_path, watermark_iso=resolved_watermark)
+
+        pruned_counts: dict[str, int] = {}
+        for table in tables:
+            pruned_counts[table] = self.outbox.prune_overlay(table, resolved_watermark)
+
+        return SnapshotRebuildResult(
+            snapshot_path=str(built_path),
+            watermark_iso=resolved_watermark,
+            table_counts=table_counts,
+            pruned_counts=pruned_counts,
+        )
+
+
+__all__ = [
+    "DEFAULT_DLQ_STREAM",
+    "DatabricksSQLWarehouseSink",
+    "DrainResult",
+    "IDENT_RE",
+    "InMemoryWarehouseSink",
+    "PlatformSyncWorker",
+    "SnapshotRebuildResult",
+    "SyncOperation",
+    "WarehouseSink",
+    "validate_identifier",
+]

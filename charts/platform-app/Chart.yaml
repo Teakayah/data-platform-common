@@ -1,0 +1,14 @@
+apiVersion: v2
+name: platform-app
+description: Shared Helm library chart for Data Platform services (API, Streamlit UI, Sync Worker, Redis).
+type: library
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - data-platform
+  - library
+  - security
+  - streamlit
+  - fastapi
+maintainers:
+  - name: Data Platform Engineering

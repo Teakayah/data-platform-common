@@ -1,0 +1,105 @@
+# Reference values demonstrating compliance with values.schema.json
+environment: production
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+auth:
+  enableMockAuth: false
+  tenantId: "00000000-0000-0000-0000-000000000000"
+  clientId: "00000000-0000-0000-0000-000000000001"
+  apiAudience: "api://data-platform"
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+image:
+  repository: ghcr.io/org/platform-service
+  tag: "1.0.0"
+  digest: ""
+  pullPolicy: IfNotPresent
+
+service:
+  enabled: true
+  type: ClusterIP
+  port: 8000
+  targetPort: 8000
+
+ingress:
+  enabled: true
+  className: nginx
+  host: app.platform.internal
+  tls:
+    enabled: true
+    secretName: platform-tls
+    clusterIssuer: letsencrypt-prod
+  stickySession:
+    enabled: false
+    cookieName: PLATFORM_AFFINITY
+  privateCidrs:
+    - "10.0.0.0/8"
+  annotations: {}
+
+replicas: 2
+
+hpa:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 75
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+persistence:
+  enabled: false
+  accessMode: ReadWriteOnce
+  size: 5Gi
+  storageClassName: ""
+  mountPath: /var/data/snapshots
+
+networkPolicy:
+  enabled: true
+  allowDns: true
+  egressPorts:
+    - 443
+    - 6379
+
+redis:
+  tls:
+    enabled: true
+  auth:
+    enabled: true
+    existingSecret: redis-auth
+    existingSecretKey: password
+  persistence:
+    appendonly: true
+    size: 5Gi
+
+syncWorker:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/org/platform-sync-worker
+    tag: "1.0.0"
+    digest: ""
+
+config:
+  LOG_LEVEL: INFO
+  AIRGAPPED_MODE: "true"
+
+secrets: {}

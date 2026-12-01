@@ -1,0 +1,38 @@
+{
+  "common": {
+    "app_title": "Plateforme de données",
+    "loading": "Chargement…",
+    "close": "Fermer",
+    "confirm": "Confirmer",
+    "cancel": "Annuler",
+    "sign_out": "Déconnexion",
+    "sign_in_entra": "Se connecter avec Microsoft Entra ID",
+    "dev_personas": "Personnages fictifs de développement",
+    "sign_in_as": "Se connecter en tant que {name}",
+    "stale_warning": "L'instantané en cache peut être obsolète",
+    "status_healthy": "Opérationnel",
+    "status_degraded": "Dégradé",
+    "status_unavailable": "Indisponible",
+    "last_updated": "Dernière mise à jour : {timestamp}"
+  },
+  "nav": {
+    "aria_language_selector": "Sélecteur de langue",
+    "aria_theme_selector": "Sélecteur de thème",
+    "role_badge": "Rôle : {role}"
+  },
+  "language": {
+    "en": "EN",
+    "fr": "FR",
+    "switch_to_en": "Passer la langue à l'anglais",
+    "switch_to_fr": "Passer la langue au français"
+  },
+  "theme": {
+    "system": "Système",
+    "light": "Clair",
+    "dark": "Sombre",
+    "switch_to": "Passer au thème {mode}"
+  },
+  "footer": {
+    "copyright": "Plateforme de données — Analytique gouvernée"
+  }
+}

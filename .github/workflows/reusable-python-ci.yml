@@ -1,0 +1,116 @@
+name: Reusable Python 3.11 CI
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        description: Python version to use
+        required: false
+        type: string
+        default: "3.11"
+      working-directory:
+        description: Repository working directory
+        required: false
+        type: string
+        default: "."
+      constraints-file:
+        description: Path to shared constraints file
+        required: false
+        type: string
+        default: "constraints/platform-constraints.txt"
+      requirements-file:
+        description: Optional requirements.txt path
+        required: false
+        type: string
+        default: ""
+      bandit-targets:
+        description: Space-separated directories to scan with bandit
+        required: false
+        type: string
+        default: "packages"
+      locale-dir:
+        description: Optional directory containing en.json and fr.json
+        required: false
+        type: string
+        default: "packages/platform-ui/src/platform_ui/locale"
+      pytest-args:
+        description: Arguments passed to pytest
+        required: false
+        type: string
+        default: "tests/ -q"
+
+permissions:
+  contents: read
+
+jobs:
+  python-ci:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ inputs.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+
+      - name: Install dependencies and security/lint tools
+        run: |
+          python -m pip install --upgrade pip
+          if [ -n "${{ inputs.requirements-file }}" ] && [ -f "${{ inputs.requirements-file }}" ]; then
+            if [ -f "${{ inputs.constraints-file }}" ]; then
+              pip install -r "${{ inputs.requirements-file }}" -c "${{ inputs.constraints-file }}"
+            else
+              pip install -r "${{ inputs.requirements-file }}"
+            fi
+          fi
+          if [ -f "packages/platform-core/pyproject.toml" ]; then
+            pip install -e packages/platform-core -c "${{ inputs.constraints-file }}"
+          fi
+          if [ -f "packages/platform-ui/pyproject.toml" ]; then
+            pip install -e packages/platform-ui -c "${{ inputs.constraints-file }}"
+          fi
+          pip install ruff bandit pip-audit pytest
+
+      - name: Lint with Ruff
+        run: ruff check .
+
+      - name: Security SAST with Bandit (blocking)
+        run: bandit -r ${{ inputs.bandit-targets }} -ll -ii -x "**/tests/**"
+
+      - name: Dependency vulnerability scan with pip-audit (blocking)
+        run: pip-audit --strict
+
+      - name: Verify EN/FR locale parity
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          locale_dir = Path("${{ inputs.locale-dir }}")
+          en_path = locale_dir / "en.json"
+          fr_path = locale_dir / "fr.json"
+          if en_path.exists() and fr_path.exists():
+              def flatten(d, prefix=""):
+                  out = {}
+                  for k, v in d.items():
+                      key = f"{prefix}.{k}" if prefix else k
+                      if isinstance(v, dict):
+                          out.update(flatten(v, key))
+                      else:
+                          out[key] = v
+                  return out
+              en = flatten(json.loads(en_path.read_text(encoding="utf-8")))
+              fr = flatten(json.loads(fr_path.read_text(encoding="utf-8")))
+              assert set(en) == set(fr), f"Locale mismatch: {set(en) ^ set(fr)}"
+              print(f"Locale parity OK ({len(en)} keys)")
+          else:
+              print("No locale directory present; skipping.")
+          PY
+
+      - name: Run pytest suite
+        run: python -m pytest ${{ inputs.pytest-args }}

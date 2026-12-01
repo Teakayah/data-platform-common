@@ -1,0 +1,205 @@
+"""Read-only DuckDB snapshot manager and atomic snapshot builder."""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import duckdb
+
+_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+META_TABLE = "_platform_meta"
+
+
+def _validate_ident(name: str) -> str:
+    if not _IDENT_RE.fullmatch(name or ""):
+        raise ValueError(f"Unsafe SQL identifier rejected: {name!r}")
+    return name
+
+
+def _quote_ident(name: str) -> str:
+    return f'"{_validate_ident(name)}"'
+
+
+def _infer_duckdb_type(values: Sequence[Any]) -> str:
+    non_null = [v for v in values if v is not None]
+    if not non_null:
+        return "VARCHAR"
+    if all(isinstance(v, bool) for v in non_null):
+        return "BOOLEAN"
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in non_null):
+        return "BIGINT"
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in non_null):
+        return "DOUBLE"
+    return "VARCHAR"
+
+
+def build_snapshot_db(
+    path: str | Path,
+    tables_dict: Mapping[str, Sequence[Mapping[str, Any]]],
+    watermark_iso: str,
+) -> Path:
+    """Build a fresh DuckDB snapshot atomically via temp file + ``os.replace``."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp.{uuid.uuid4().hex}"
+
+    conn = duckdb.connect(str(tmp_path), read_only=False)
+    try:
+        conn.execute(
+            f"CREATE TABLE {META_TABLE} (key VARCHAR PRIMARY KEY, value VARCHAR)"
+        )
+        conn.execute(
+            f"INSERT INTO {META_TABLE} (key, value) VALUES (?, ?)",
+            ["watermark_iso", watermark_iso],
+        )
+
+        for table_name, rows in tables_dict.items():
+            q_table = _quote_ident(table_name)
+            row_list = [dict(r) for r in rows]
+            if not row_list:
+                conn.execute(f"CREATE TABLE {q_table} (id VARCHAR)")
+                continue
+
+            # Preserve deterministic column ordering across all rows
+            columns: list[str] = []
+            seen: set[str] = set()
+            for row in row_list:
+                for col in row.keys():
+                    _validate_ident(col)
+                    if col not in seen:
+                        seen.add(col)
+                        columns.append(col)
+
+            col_defs = []
+            for col in columns:
+                col_type = _infer_duckdb_type([r.get(col) for r in row_list])
+                col_defs.append(f"{_quote_ident(col)} {col_type}")
+
+            conn.execute(f"CREATE TABLE {q_table} ({', '.join(col_defs)})")
+            placeholders = ", ".join(["?"] * len(columns))
+            col_list_sql = ", ".join(_quote_ident(c) for c in columns)
+            insert_sql = f"INSERT INTO {q_table} ({col_list_sql}) VALUES ({placeholders})"
+            for row in row_list:
+                conn.execute(insert_sql, [row.get(c) for c in columns])
+    finally:
+        conn.close()
+
+    os.replace(tmp_path, target)
+    return target
+
+
+class ReadOnlyDuckDBManager:
+    """Thread-safe read-only DuckDB snapshot manager with atomic snapshot swapping."""
+
+    def __init__(
+        self,
+        snapshot_path: str | Path | None = None,
+        *,
+        watermark_iso: str | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._path: Path | None = None
+        self._conn: duckdb.DuckDBPyConnection | None = None
+        self._watermark_iso: str | None = watermark_iso
+        if snapshot_path is not None:
+            self.swap_snapshot(snapshot_path, watermark_iso=watermark_iso)
+
+    @property
+    def snapshot_path(self) -> Path | None:
+        with self._lock:
+            return self._path
+
+    @property
+    def watermark_iso(self) -> str | None:
+        with self._lock:
+            return self._watermark_iso
+
+    def _read_watermark(self, conn: duckdb.DuckDBPyConnection) -> str | None:
+        try:
+            row = conn.execute(
+                f"SELECT value FROM {META_TABLE} WHERE key = 'watermark_iso'"
+            ).fetchone()
+            return str(row[0]) if row and row[0] is not None else None
+        except duckdb.Error:
+            return None
+
+    def swap_snapshot(
+        self,
+        new_path: str | Path,
+        watermark_iso: str | None = None,
+    ) -> None:
+        """Open ``new_path`` with ``read_only=True`` and atomically replace the active connection."""
+        resolved = Path(new_path).resolve()
+        with self._lock:
+            same_path = self._path is not None and self._path.resolve() == resolved
+            if same_path and self._conn is not None:
+                # DuckDB caches DatabaseInstance by path while any connection is open;
+                # close the old connection first when reloading an os.replace()'d path.
+                self._conn.close()
+                self._conn = None
+
+            new_conn = duckdb.connect(str(resolved), read_only=True)
+            detected_watermark = watermark_iso or self._read_watermark(new_conn)
+
+            old_conn = self._conn
+            self._conn = new_conn
+            self._path = resolved
+            self._watermark_iso = detected_watermark
+
+            if old_conn is not None:
+                old_conn.close()
+
+    def query(
+        self,
+        sql: str,
+        params: Sequence[Any] | None = None,
+    ) -> list[tuple[Any, ...]]:
+        """Execute a read-only SQL query and return row tuples."""
+        with self._lock:
+            if self._conn is None:
+                raise RuntimeError("No DuckDB snapshot is currently loaded.")
+            cursor = self._conn.execute(sql, list(params or ()))
+            return cursor.fetchall()
+
+    def query_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Execute a read-only SQL query and return a list of column-keyed dicts."""
+        with self._lock:
+            if self._conn is None:
+                return []
+            cursor = self._conn.execute(sql, list(params or ()))
+            cols = [desc[0] for desc in (cursor.description or ())]
+            return [dict(zip(cols, row)) for row in cursor.fetchall()]
+
+    def read_table(self, table: str) -> list[dict[str, Any]]:
+        """Return all rows of ``table`` as dicts (returns ``[]`` if no snapshot or table missing)."""
+        q_table = _quote_ident(table)
+        with self._lock:
+            if self._conn is None:
+                return []
+            try:
+                return self.query_dicts(f"SELECT * FROM {q_table}")
+            except duckdb.Error:
+                return []
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+                self._path = None
+
+
+__all__ = [
+    "META_TABLE",
+    "ReadOnlyDuckDBManager",
+    "build_snapshot_db",
+]

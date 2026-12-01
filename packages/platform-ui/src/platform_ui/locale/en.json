@@ -1,0 +1,38 @@
+{
+  "common": {
+    "app_title": "Data Platform",
+    "loading": "Loading…",
+    "close": "Close",
+    "confirm": "Confirm",
+    "cancel": "Cancel",
+    "sign_out": "Sign out",
+    "sign_in_entra": "Sign in with Microsoft Entra ID",
+    "dev_personas": "Development Mock Personas",
+    "sign_in_as": "Sign in as {name}",
+    "stale_warning": "Cached snapshot may be stale",
+    "status_healthy": "Healthy",
+    "status_degraded": "Degraded",
+    "status_unavailable": "Unavailable",
+    "last_updated": "Last updated: {timestamp}"
+  },
+  "nav": {
+    "aria_language_selector": "Language selector",
+    "aria_theme_selector": "Theme mode selector",
+    "role_badge": "Role: {role}"
+  },
+  "language": {
+    "en": "EN",
+    "fr": "FR",
+    "switch_to_en": "Switch language to English",
+    "switch_to_fr": "Switch language to French"
+  },
+  "theme": {
+    "system": "System",
+    "light": "Light",
+    "dark": "Dark",
+    "switch_to": "Switch theme to {mode}"
+  },
+  "footer": {
+    "copyright": "Data Platform — Governed Analytics"
+  }
+}
