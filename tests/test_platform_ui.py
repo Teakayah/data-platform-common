@@ -131,6 +131,13 @@ def test_header_observer_js_guard_and_streamlit_apptest() -> None:
         )
         from platform_ui.theme import inject_theme_css
 
+        class Preferences:
+            def load(self):
+                return st.session_state.get("persisted_mode")
+
+            def save(self, mode):
+                st.session_state["persisted_mode"] = mode
+
         inject_theme_css(theme_mode="light", airgapped=True)
         res = render_header(
             app_title="Test App",
@@ -139,6 +146,7 @@ def test_header_observer_js_guard_and_streamlit_apptest() -> None:
             locale="en",
             user_email="alice@example.com",
             user_role="admin",
+            theme_preferences=Preferences(),
             inject_observer=False,
         )
         st.session_state["header_res"] = res
@@ -164,6 +172,10 @@ def test_header_observer_js_guard_and_streamlit_apptest() -> None:
     at.run()
     assert not at.exception
     assert at.session_state["header_res"]["tab"] == "catalog"
+    at.button(key="platform_theme_dark").click().run()
+    assert at.session_state["persisted_mode"] == "dark"
+    at.run()
+    assert at.session_state["header_res"]["theme_mode"] == "dark"
 
     # Click French toggle & Confirm button
     at.button(key="platform_lang_fr").click().run()

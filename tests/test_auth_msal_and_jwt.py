@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import time
+from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import jwt
 import msal
 import pytest
+from requests import Response
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
@@ -21,12 +26,14 @@ from platform_core.auth import (
     AuthError,
     AuthorizationError,
     EntraJWTValidator,
+    IdentityProviderUnavailable,
     RedisMSALSessionManager,
     require_roles,
     resolve_mock_persona,
     sanitize_return_to,
 )
 from platform_core.redis_client import InMemoryRedisClient
+from platform_core.browser_auth import BrowserAuth
 
 
 class _FakeMSALApp:
@@ -39,14 +46,18 @@ class _FakeMSALApp:
         self.token_cache = token_cache
         self.silent_calls: list[dict[str, Any]] = []
 
-    def get_authorization_request_url(self, *, scopes: list[str], state: str, nonce: str, redirect_uri: str) -> str:
-        return (
-            f"{self.authority}/oauth2/v2.0/authorize"
-            f"?client_id={self.client_id}&state={state}&nonce={nonce}&redirect_uri={redirect_uri}"
-        )
+    def initiate_auth_code_flow(self, *, scopes, state, redirect_uri, response_mode):
+        assert response_mode == "query"
+        return {
+            "auth_uri": f"{self.authority}/oauth2/v2.0/authorize?state={state}",
+            "state": state, "nonce": "fixed-nonce", "code_verifier": "test-verifier",
+            "redirect_uri": redirect_uri, "scope": scopes,
+        }
 
-    def acquire_token_by_authorization_code(self, *, code: str, scopes: list[str], redirect_uri: str) -> dict[str, Any]:
-        del scopes, redirect_uri
+    def acquire_token_by_auth_code_flow(self, flow, response) -> dict[str, Any]:
+        assert flow["state"] == response["state"]
+        assert flow["code_verifier"] == "test-verifier"
+        code = response["code"]
         oid = f"oid-{code}"
         home_id = f"{oid}.tenant-1"
         self.token_cache.deserialize(
@@ -71,7 +82,8 @@ class _FakeMSALApp:
                 "oid": oid,
                 "preferred_username": f"{code}@example.com",
                 "name": f"User {code}",
-                "nonce": "fixed-nonce",
+                "nonce": None if code == "missing-nonce" else "fixture-wire-nonce",
+                "tid": "tenant-1",
                 "roles": ["operations_viewer"],
             },
         }
@@ -96,32 +108,32 @@ def test_msal_redis_session_isolation_and_no_accounts0_fallback() -> None:
     )
 
     url_a, state_a = mgr.build_auth_url(
+        browser_binding="browser-a",
         redirect_uri="https://app.local/callback",
         scopes=["User.Read"],
         return_to="/dictionary?tab=tables&table=orders",
-        nonce="fixed-nonce",
     )
     assert "state=" in url_a
 
     url_b, state_b = mgr.build_auth_url(
+        browser_binding="browser-b",
         redirect_uri="https://app.local/callback",
         scopes=["User.Read"],
         return_to="//evil.example.com/phish",
-        nonce="fixed-nonce",
     )
     assert "state=" in url_b
 
+    with pytest.raises(AuthError, match="Invalid or expired"):
+        mgr.complete_auth_code_flow(code="alice", state=state_a, browser_binding="browser-b")
     sid_a, sess_a = mgr.complete_auth_code_flow(
         code="alice",
         state=state_a,
-        redirect_uri="https://app.local/callback",
-        scopes=["User.Read"],
+        browser_binding="browser-a",
     )
     sid_b, sess_b = mgr.complete_auth_code_flow(
         code="bob",
         state=state_b,
-        redirect_uri="https://app.local/callback",
-        scopes=["User.Read"],
+        browser_binding="browser-b",
     )
     assert sid_a != sid_b
     assert sess_a["return_to"] == "/dictionary?tab=tables&table=orders"
@@ -132,9 +144,14 @@ def test_msal_redis_session_isolation_and_no_accounts0_fallback() -> None:
         mgr.complete_auth_code_flow(
             code="alice",
             state=state_a,
-            redirect_uri="https://app.local/callback",
-            scopes=["User.Read"],
+            browser_binding="browser-a",
         )
+
+    _, state_c = mgr.build_auth_url(
+        browser_binding="browser-c", redirect_uri="https://app.local/callback", scopes=["User.Read"],
+    )
+    with pytest.raises(AuthError, match="nonce is missing"):
+        mgr.complete_auth_code_flow(code="missing-nonce", state=state_c, browser_binding="browser-c")
 
     # Silent refresh stays strictly isolated per session
     tok_a = mgr.acquire_token_silent(sid_a, ["User.Read"])
@@ -143,10 +160,12 @@ def test_msal_redis_session_isolation_and_no_accounts0_fallback() -> None:
     assert tok_b and tok_b["access_token"] == "silent-oid-bob"
 
     # Security invariant: empty identity NEVER falls back to accounts[0]
-    raw_sess = json.loads(redis_client.get(f"platform:session:{sid_a}") or "{}")
+    assert "msal_cache" not in sess_a
+    session_key = f"{mgr.key_prefix}:session:{sid_a}"
+    raw_sess = json.loads(redis_client.get(session_key) or "{}")
     raw_sess["oid"] = ""
     raw_sess["home_account_id"] = ""
-    redis_client.set(f"platform:session:{sid_a}", json.dumps(raw_sess))
+    redis_client.set(session_key, json.dumps(raw_sess))
     assert mgr.acquire_token_silent(sid_a, ["User.Read"]) is None
     # Mismatched oid also returns None
     assert (
@@ -187,6 +206,93 @@ def test_sanitize_return_to_and_csrf_and_logout_url() -> None:
     assert logout_url.startswith("https://login.microsoftonline.com/tid-123/oauth2/v2.0/logout?")
 
 
+def test_browser_auth_issues_separate_app_cookies_and_preserves_deep_link():
+    redis_client = InMemoryRedisClient()
+
+    def build_app(app_name):
+        manager = RedisMSALSessionManager(
+            redis_client=redis_client, client_id=app_name, client_secret="fixture-secret",
+            tenant_id="tenant-1", msal_app_factory=_FakeMSALApp,
+        )
+        auth = BrowserAuth(manager, app_name=app_name, redirect_uri=f"https://{app_name}.test/callback",
+                           scopes=("User.Read",), csrf_cookie="fixture-csrf")
+        app = FastAPI()
+        app.get("/login")(auth.login)
+        app.get("/callback")(auth.callback)
+        return auth, TestClient(app, base_url=f"https://{app_name}.test", follow_redirects=False)
+
+    portal_auth, portal = build_app("portal")
+    dictionary_auth, dictionary = build_app("dictionary")
+    login = portal.get("/login", params={"return_to": "/search"})
+    assert "HttpOnly" in login.headers["set-cookie"] and "Secure" in login.headers["set-cookie"]
+    portal_state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+    portal_callback = portal.get("/callback", params={"code": "alice", "state": portal_state})
+    assert portal_callback.status_code == 303
+    portal_session = portal.cookies.get(portal_auth.session_cookie)
+    assert portal_session
+    assert dictionary_auth.manager.get_session(portal_session) is None
+
+    table_route = "/?table=finance.reporting.sales"
+    login = dictionary.get("/login", params={"return_to": table_route})
+    dictionary_state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+    response = dictionary.get("/callback", params={"code": "alice", "state": dictionary_state})
+    assert response.status_code == 303
+    assert response.headers["location"] == table_route
+    assert dictionary.cookies.get(dictionary_auth.session_cookie) != portal_session
+
+
+def test_msal_sends_pkce_verifier_and_accepts_the_on_wire_nonce():
+    authority = "https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111"
+    client_id = "22222222-2222-2222-2222-222222222222"
+    tenant_id = authority.rsplit("/", 1)[1]
+    query = {}
+
+    def reply(body):
+        response = Response()
+        response.status_code = 200
+        response._content = json.dumps(body).encode()
+        return response
+
+    class TestEntra:
+        def get(self, url, **kwargs):
+            assert url == f"{authority}/v2.0/.well-known/openid-configuration"
+            return reply({
+                "authorization_endpoint": f"{authority}/oauth2/v2.0/authorize",
+                "token_endpoint": f"{authority}/oauth2/v2.0/token",
+                "issuer": f"{authority}/v2.0",
+            })
+
+        def post(self, url, *, data, **kwargs):
+            assert url == f"{authority}/oauth2/v2.0/token"
+            challenge = base64.urlsafe_b64encode(
+                hashlib.sha256(data["code_verifier"].encode()).digest()
+            ).decode().rstrip("=")
+            assert challenge == query["code_challenge"][0]
+            now = int(time.time())
+            claims = {
+                "iss": f"{authority}/v2.0", "aud": client_id, "tid": tenant_id, "oid": "alice",
+                "sub": "alice", "iat": now, "exp": now + 3600, "nonce": query["nonce"][0],
+            }
+            return reply({
+                "id_token": jwt.encode(claims, "fixture-signing-key-for-test-only", algorithm="HS256"),
+                "access_token": "fixture-access-token", "expires_in": 3600, "token_type": "Bearer",
+            })
+
+    manager = RedisMSALSessionManager(
+        redis_client=InMemoryRedisClient(), tenant_id=tenant_id, client_id=client_id,
+        client_secret="fixture-secret",
+        msal_app_factory=lambda **kwargs: msal.ConfidentialClientApplication(http_client=TestEntra(), **kwargs),
+    )
+    url, state = manager.build_auth_url(
+        browser_binding="browser-fixture", redirect_uri="https://portal.test/callback", scopes=("User.Read",),
+    )
+    query.update(parse_qs(urlsplit(url).query))
+    assert query["code_challenge_method"] == ["S256"]
+    _, session = manager.complete_auth_code_flow(
+        code="fixture-code", state=state, browser_binding="browser-fixture",
+    )
+    assert session["oid"] == "alice"
+
 def _generate_rsa_jwk(kid: str) -> tuple[Any, dict[str, Any]]:
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     jwk_dict = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
@@ -194,6 +300,44 @@ def _generate_rsa_jwk(kid: str) -> tuple[Any, dict[str, Any]]:
     jwk_dict["use"] = "sig"
     jwk_dict["alg"] = "RS256"
     return private_key, jwk_dict
+
+
+def test_signing_key_cache_limits_refresh_and_recovers_after_provider_failure(monkeypatch):
+    _, key = _generate_rsa_jwk("known")
+    now = 100.0
+    calls = 0
+    available = False
+    monkeypatch.setattr("platform_core.auth.time", SimpleNamespace(monotonic=lambda: now))
+
+    def issuer(_):
+        nonlocal calls
+        calls += 1
+        if not available:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"keys": [key]})
+
+    async def check():
+        nonlocal now, available
+        async with httpx.AsyncClient(transport=httpx.MockTransport(issuer)) as client:
+            validator = EntraJWTValidator(
+                tenant_id="tenant-fixture", allowed_audiences=("api-fixture",), http_client=client,
+            )
+            with pytest.raises(IdentityProviderUnavailable):
+                await validator.get_signing_key("known")
+            available = True
+            with pytest.raises(IdentityProviderUnavailable):
+                await validator.get_signing_key("known")
+            assert calls == 1
+            now += 6
+            assert await validator.get_signing_key("known")
+            for key_id in ("unknown-one", "unknown-two"):
+                with pytest.raises(AuthError, match="Unknown Entra signing key"):
+                    await validator.get_signing_key(key_id)
+            assert calls == 3
+            assert await validator.get_signing_key("known")
+            assert calls == 3
+
+    asyncio.run(check())
 
 
 def test_entra_jwt_validator_jwks_kid_refresh_claims_obo_and_graph_ssrf() -> None:

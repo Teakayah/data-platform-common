@@ -163,6 +163,8 @@ class IdempotencyGuard:
         ttl_seconds: int = 86400,
         key_prefix: str = "platform:idemp",
     ) -> None:
+        if ttl_seconds < 1:
+            raise ValueError("Idempotency TTL must be positive.")
         self.redis = redis_client
         self.ttl_seconds = ttl_seconds
         self.key_prefix = key_prefix
@@ -177,6 +179,36 @@ class IdempotencyGuard:
             f"{actor}|{action}|{idempotency_key}".encode("utf-8")
         ).hexdigest()
         return f"{self.key_prefix}:{digest}"
+
+    def execute(
+        self,
+        operation: Callable[[], tuple[int, Any]],
+        *,
+        actor: str,
+        action: str,
+        idempotency_key: str | None,
+        payload: Any,
+    ) -> dict[str, Any]:
+        """Reserve a request before execution and replay the response across replicas."""
+        if not idempotency_key:
+            code, body = operation()
+            return {"status_code": code, "body": body}
+
+        key = self._redis_key(actor, action, idempotency_key)
+        payload_hash = self.compute_payload_hash(payload)
+        reservation = json.dumps({"payload_hash": payload_hash, "pending": uuid.uuid4().hex})
+        if not self.redis.set(key, reservation, nx=True, ex=self.ttl_seconds):
+            cached = self.check(actor=actor, action=action, idempotency_key=idempotency_key, payload=payload)
+            if cached is None:
+                raise HTTPException(status_code=409, detail="Idempotency reservation changed. Retry the request.")
+            return cached
+
+        code, body = operation()
+        response = {"status_code": code, "body": body}
+        completed = json.dumps({"payload_hash": payload_hash, **response}, default=str)
+        if not self.redis.compare_and_set(key, reservation, completed, ttl_seconds=self.ttl_seconds):
+            raise HTTPException(status_code=409, detail="Idempotency reservation expired before the response was saved.")
+        return response
 
     def check(
         self,
@@ -199,6 +231,8 @@ class IdempotencyGuard:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Idempotency-Key reuse with different request payload.",
             )
+        if record.get("pending"):
+            raise HTTPException(status_code=409, detail="A request with this Idempotency-Key is already in progress.")
         return {
             "status_code": int(record.get("status_code", 200)),
             "body": record.get("body"),
@@ -214,7 +248,7 @@ class IdempotencyGuard:
         status_code: int,
         body: Any,
     ) -> None:
-        """Persist idempotent execution response in Redis."""
+        """Persist a response for existing check/record callers. New mutations use execute."""
         if not idempotency_key:
             return
         entry = {
@@ -298,12 +332,12 @@ class AdminAuditStore:
         limit: int = 50,
     ) -> list[AuditEvent]:
         """Return newest-first merged audit events (RO DuckDB baseline + Redis overlay)."""
-        base_rows = (
-            self.db_manager.read_table(self.table_name)
+        base_rows, generation = (
+            self.db_manager.read_table_with_generation(self.table_name)
             if self.db_manager is not None
-            else []
+            else ([], 0)
         )
-        merged = self.outbox.read_merged(self.table_name, base_rows, "event_id")
+        merged = self.outbox.read_merged(self.table_name, base_rows, "event_id", snapshot_generation=generation)
 
         events: list[AuditEvent] = []
         for row in merged:

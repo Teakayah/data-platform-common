@@ -1,6 +1,6 @@
 {{- define "platform-app.hpa" -}}
-{{- if .Values.hpa.enabled -}}
 {{- $component := default "app" .component -}}
+{{- if and .Values.hpa.enabled (ne $component "sync-worker") -}}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:

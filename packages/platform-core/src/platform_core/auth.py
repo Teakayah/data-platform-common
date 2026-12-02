@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -10,16 +11,16 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 import httpx
 import jwt
 import msal
-from fastapi import Depends, HTTPException, Request, status
-from jwt import InvalidTokenError
+from fastapi import HTTPException, Request, status
+from jwt import InvalidKeyError, InvalidTokenError
 from jwt.algorithms import RSAAlgorithm
 
-from platform_core.config import is_mock_auth_enabled
+from platform_core.config import get_environment, is_mock_auth_enabled
 from platform_core.http_client import create_async_client
 from platform_core.redis_client import RedisClient
 
@@ -43,6 +44,10 @@ OBO_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 
 class AuthError(Exception):
     """Raised on authentication or token validation failure."""
+
+
+class IdentityProviderUnavailable(AuthError):
+    """Raised when the provider's signing keys cannot be retrieved or used."""
 
 
 class AuthorizationError(Exception):
@@ -362,14 +367,15 @@ class RedisMSALSessionManager:
         self.authority = authority or f"https://login.microsoftonline.com/{tenant_id}"
         self.session_ttl_seconds = session_ttl_seconds
         self.state_ttl_seconds = state_ttl_seconds
-        self.key_prefix = key_prefix
+        self.key_prefix = f"{key_prefix}:{get_environment()}:{tenant_id}:{client_id}"
         self._msal_app_factory = msal_app_factory
 
     def _session_key(self, session_id: str) -> str:
         return f"{self.key_prefix}:session:{session_id}"
 
-    def _state_key(self, state: str) -> str:
-        return f"{self.key_prefix}:oidc_state:{state}"
+    def _state_key(self, state: str, browser_binding: str) -> str:
+        digest = hashlib.sha256(f"{state}:{browser_binding}".encode()).hexdigest()
+        return f"{self.key_prefix}:oidc_state:{digest}"
 
     def _csrf_key(self, session_id: str) -> str:
         return f"{self.key_prefix}:csrf:{session_id}"
@@ -413,6 +419,7 @@ class RedisMSALSessionManager:
             "name": str(user_info.get("name") or ""),
             "roles": list(user_info.get("roles") or ()),
             "groups": list(user_info.get("groups") or ()),
+            "groups_overage": bool(user_info.get("groups_overage")),
             "return_to": sanitize_return_to(return_to),
             "msal_cache": token_cache.serialize() if token_cache is not None else "",
             "created_at": int(time.time()),
@@ -424,14 +431,20 @@ class RedisMSALSessionManager:
         )
         return session_id
 
-    def get_session(self, session_id: str) -> dict[str, Any] | None:
-        """Fetch session metadata (without exposing raw tokens) from Redis."""
+    def _get_session_record(self, session_id: str) -> dict[str, Any] | None:
         if not session_id:
             return None
         raw = self.redis.get(self._session_key(session_id))
         if not raw:
             return None
         return json.loads(raw)
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        """Fetch session metadata without returning the MSAL cache."""
+        record = self._get_session_record(session_id)
+        if record is not None:
+            record.pop("msal_cache", None)
+        return record
 
     def delete_session(self, session_id: str) -> None:
         """Revoke session and bound CSRF token from Redis."""
@@ -442,66 +455,63 @@ class RedisMSALSessionManager:
     def build_auth_url(
         self,
         *,
+        browser_binding: str,
         redirect_uri: str,
         scopes: Sequence[str],
         return_to: str | None = None,
-        state: str | None = None,
-        nonce: str | None = None,
     ) -> tuple[str, str]:
         """Generate an Entra OIDC authorization URL and store sanitized ``return_to`` in Redis."""
-        resolved_state = state or secrets.token_urlsafe(24)
-        resolved_nonce = nonce or secrets.token_urlsafe(24)
-        safe_return = sanitize_return_to(return_to)
-
-        cache = msal.SerializableTokenCache()
-        app = self._build_msal_app(cache)
-        auth_url = app.get_authorization_request_url(
+        if not browser_binding:
+            raise AuthError("Missing OIDC browser binding.")
+        state = secrets.token_urlsafe(32)
+        app = self._build_msal_app(msal.SerializableTokenCache())
+        flow = app.initiate_auth_code_flow(
             scopes=list(scopes),
-            state=resolved_state,
-            nonce=resolved_nonce,
+            state=state,
             redirect_uri=redirect_uri,
+            response_mode="query",
         )
+        if not flow.get("auth_uri") or not flow.get("code_verifier") or not flow.get("nonce"):
+            raise AuthError("Unable to start Entra sign-in.")
         self.redis.set(
-            self._state_key(resolved_state),
-            json.dumps({"nonce": resolved_nonce, "return_to": safe_return}),
+            self._state_key(state, browser_binding),
+            json.dumps({"flow": flow, "return_to": sanitize_return_to(return_to)}),
             ex=self.state_ttl_seconds,
         )
-        return str(auth_url), resolved_state
+        return str(flow["auth_uri"]), state
 
     def complete_auth_code_flow(
         self,
         *,
         code: str,
         state: str,
-        redirect_uri: str,
-        scopes: Sequence[str],
+        browser_binding: str,
     ) -> tuple[str, dict[str, Any]]:
         """Validate one-time state, exchange authorization code, and persist per-session MSAL cache."""
-        if not state or not code:
+        if not state or not code or not browser_binding:
             raise AuthError("Missing OIDC authorization code or state.")
 
-        state_key = self._state_key(state)
-        raw_state = self.redis.get(state_key)
-        self.redis.delete(state_key)
+        raw_state = self.redis.getdel(self._state_key(state, browser_binding))
         if not raw_state:
             raise AuthError("Invalid or expired OIDC state.")
         state_payload = json.loads(raw_state)
 
         cache = msal.SerializableTokenCache()
         app = self._build_msal_app(cache)
-        result = app.acquire_token_by_authorization_code(
-            code=code,
-            scopes=list(scopes),
-            redirect_uri=redirect_uri,
-        )
+        flow = state_payload["flow"]
+        try:
+            result = app.acquire_token_by_auth_code_flow(flow, {"code": code, "state": state})
+        except (ValueError, RuntimeError) as exc:
+            raise AuthError("Invalid Entra sign-in response.") from exc
         if not isinstance(result, dict) or "error" in result or not result.get("access_token"):
-            err_desc = result.get("error") if isinstance(result, dict) else "token_exchange_failed"
-            raise AuthError(f"MSAL authorization code exchange failed: {err_desc}")
+            raise AuthError("MSAL authorization code exchange failed.")
 
         claims = result.get("id_token_claims") or {}
-        expected_nonce = state_payload.get("nonce")
-        if claims.get("nonce") and expected_nonce and claims.get("nonce") != expected_nonce:
-            raise AuthError("OIDC nonce mismatch.")
+        # MSAL binds the nonce to the flow using its own hashed on-wire value.
+        if not claims.get("nonce"):
+            raise AuthError("OIDC nonce is missing.")
+        if claims.get("tid") != self.tenant_id or not claims.get("oid"):
+            raise AuthError("Unexpected Entra tenant or missing user identity.")
 
         accounts = app.get_accounts()
         oid = str(claims.get("oid") or "")
@@ -510,8 +520,6 @@ class RedisMSALSessionManager:
             if oid and acct.get("local_account_id") == oid:
                 home_account_id = str(acct.get("home_account_id") or "")
                 break
-        if not home_account_id and len(accounts) == 1:
-            home_account_id = str(accounts[0].get("home_account_id") or "")
 
         user_info = {
             "oid": oid,
@@ -520,6 +528,7 @@ class RedisMSALSessionManager:
             "name": claims.get("name") or "",
             "roles": claims.get("roles") or [],
             "groups": claims.get("groups") or [],
+            "groups_overage": "groups" in (claims.get("_claim_names") or {}) or bool(claims.get("hasgroups")),
         }
         session_id = self.create_session(
             user_info=user_info,
@@ -538,7 +547,7 @@ class RedisMSALSessionManager:
         expected_oid: str | None = None,
     ) -> dict[str, Any] | None:
         """Silently refresh tokens strictly matching ``home_account_id`` or ``oid`` (no ``accounts[0]`` fallback)."""
-        session = self.get_session(session_id)
+        session = self._get_session_record(session_id)
         if not session:
             return None
 
@@ -556,10 +565,9 @@ class RedisMSALSessionManager:
         for acct in accounts:
             acct_home = str(acct.get("home_account_id") or "")
             acct_oid = str(acct.get("local_account_id") or "")
-            if target_home_id and acct_home == target_home_id:
-                matched_account = acct
-                break
-            if target_oid and acct_oid == target_oid:
+            if (not target_home_id or acct_home == target_home_id) and (
+                not target_oid or acct_oid == target_oid
+            ):
                 matched_account = acct
                 break
 
@@ -572,11 +580,10 @@ class RedisMSALSessionManager:
 
         if getattr(cache, "has_state_changed", False):
             session["msal_cache"] = cache.serialize()
-            self.redis.set(
-                self._session_key(session_id),
-                json.dumps(session),
-                ex=self.session_ttl_seconds,
-            )
+            if not self.redis.replace(self._session_key(session_id), json.dumps(session)):
+                return None
+        elif self._get_session_record(session_id) is None:
+            return None
         return result
 
     def build_logout_url(self, post_logout_redirect_uri: str) -> str:
@@ -587,8 +594,8 @@ class RedisMSALSessionManager:
 
     def generate_csrf_token(self, session_id: str) -> str:
         """Create and store a cryptographic CSRF token bound to ``session_id``."""
-        if not session_id:
-            raise AuthError("Cannot create CSRF token without session_id.")
+        if not session_id or not self.get_session(session_id):
+            raise AuthError("Cannot create a CSRF token for an inactive session.")
         token = secrets.token_urlsafe(32)
         self.redis.set(self._csrf_key(session_id), token, ex=self.session_ttl_seconds)
         return token
@@ -637,7 +644,9 @@ class EntraJWTValidator:
         self._jwks_lock = asyncio.Lock()
         self._keys_by_kid: dict[str, dict[str, Any]] = {}
         self._jwks_fetched_at: float = 0.0
-        self._refreshed_unknown_kids: set[str] = set()
+        self._last_jwks_attempt: float | None = None
+        self._last_unknown_refresh: float | None = None
+        self._jwks_refresh_failed = False
 
     async def _fetch_jwks(self) -> dict[str, dict[str, Any]]:
         owns_client = self._http_client is None
@@ -646,41 +655,84 @@ class EntraJWTValidator:
             resp = await client.get(self.jwks_uri)
             resp.raise_for_status()
             payload = resp.json()
-            keys = payload.get("keys", [])
+            keys = payload.get("keys") if isinstance(payload, dict) else None
+            if not isinstance(keys, list):
+                raise ValueError("Invalid signing key set.")
             return {
                 str(k["kid"]): k
                 for k in keys
-                if isinstance(k, dict) and k.get("kid")
+                if isinstance(k, dict) and k.get("kid") and k.get("kty") == "RSA"
+                and k.get("use", "sig") == "sig" and k.get("alg", "RS256") == "RS256"
             }
         finally:
             if owns_client:
                 await client.aclose()
 
     async def get_signing_key(self, kid: str) -> Any:
-        """Fetch RSA public key for ``kid`` with lock-guarded single refresh on ``kid`` miss."""
-        now = time.monotonic()
-        if (
-            kid in self._keys_by_kid
-            and (now - self._jwks_fetched_at) < self._jwks_cache_ttl_seconds
-        ):
-            return RSAAlgorithm.from_jwk(json.dumps(self._keys_by_kid[kid]))
+        """Refresh on expiry or key rotation, with bounded refreshes for unknown keys."""
+        if kid not in self._keys_by_kid or self._jwks_expired():
+            async with self._jwks_lock:
+                expired = self._jwks_expired()
+                if expired or kid not in self._keys_by_kid:
+                    now = time.monotonic()
+                    if self._jwks_refresh_failed and self._last_jwks_attempt is not None and (
+                        now - self._last_jwks_attempt < 5
+                    ):
+                        raise IdentityProviderUnavailable("Entra signing keys are temporarily unavailable.")
+                    if not expired:
+                        if self._last_unknown_refresh is not None and now - self._last_unknown_refresh < 30:
+                            raise AuthError("Unknown Entra signing key.")
+                        self._last_unknown_refresh = now
+                    self._last_jwks_attempt = now
+                    try:
+                        keys = await self._fetch_jwks()
+                        if not keys:
+                            raise ValueError("Entra returned no usable signing keys.")
+                    except (httpx.HTTPError, ValueError) as exc:
+                        self._jwks_refresh_failed = True
+                        raise IdentityProviderUnavailable("Entra signing keys are temporarily unavailable.") from exc
+                    self._jwks_refresh_failed = False
+                    self._keys_by_kid = keys
+                    self._jwks_fetched_at = time.monotonic()
 
-        async with self._jwks_lock:
-            now = time.monotonic()
-            expired = (now - self._jwks_fetched_at) >= self._jwks_cache_ttl_seconds
-            if kid in self._keys_by_kid and not expired:
-                return RSAAlgorithm.from_jwk(json.dumps(self._keys_by_kid[kid]))
+        jwk = self._keys_by_kid.get(kid)
+        if jwk is None:
+            raise AuthError("Unknown Entra signing key.")
+        try:
+            return RSAAlgorithm.from_jwk(jwk)
+        except (InvalidKeyError, KeyError, TypeError, ValueError) as exc:
+            raise IdentityProviderUnavailable("Entra returned an invalid signing key.") from exc
 
-            if not expired and kid in self._refreshed_unknown_kids:
-                raise AuthError(f"Unknown JWKS signing key id: {kid}")
+    def _jwks_expired(self) -> bool:
+        return not self._keys_by_kid or time.monotonic() - self._jwks_fetched_at >= self._jwks_cache_ttl_seconds
 
-            self._keys_by_kid = await self._fetch_jwks()
-            self._jwks_fetched_at = time.monotonic()
-            if kid not in self._keys_by_kid:
-                self._refreshed_unknown_kids.add(kid)
-                raise AuthError(f"Signing key id '{kid}' not found in JWKS.")
-            self._refreshed_unknown_kids.discard(kid)
-            return RSAAlgorithm.from_jwk(json.dumps(self._keys_by_kid[kid]))
+    async def decode_access_token(self, token: str) -> dict[str, Any]:
+        """Validate the signature, issuer, audience, expiry and tenant before returning claims."""
+        if not self.tenant_id or not self.allowed_audiences or not token or token.count(".") != 2:
+            raise AuthError("Invalid bearer token or Entra configuration.")
+        try:
+            header = jwt.get_unverified_header(token)
+        except InvalidTokenError as exc:
+            raise AuthError("Invalid JWT header.") from exc
+        kid = header.get("kid")
+        if header.get("alg") != "RS256" or not isinstance(kid, str) or not 1 <= len(kid) <= 256:
+            raise AuthError("JWT must use RS256 with a valid kid header.")
+
+        public_key = await self.get_signing_key(kid)
+        try:
+            claims = jwt.decode(
+                token,
+                key=public_key,
+                algorithms=["RS256"],
+                audience=self.allowed_audiences,
+                issuer=self.valid_issuers,
+                options={"require": ["exp", "iss", "aud", "tid"]},
+            )
+        except (InvalidTokenError, TypeError, OverflowError) as exc:
+            raise AuthError("Invalid or expired Entra access token.") from exc
+        if claims["tid"] != self.tenant_id:
+            raise AuthError("JWT tenant ID mismatch.")
+        return claims
 
     async def validate_token(
         self,
@@ -690,34 +742,7 @@ class EntraJWTValidator:
         require_mfa: bool = False,
     ) -> AuthenticatedUser:
         """Verify RS256 Entra JWT signature, ``iss``, ``aud``, ``exp``, ``tid``, scopes, and MFA ``amr``."""
-        if not token or token.count(".") != 2:
-            raise AuthError("Malformed bearer token.")
-
-        try:
-            header = jwt.get_unverified_header(token)
-        except InvalidTokenError as exc:
-            raise AuthError("Invalid JWT header.") from exc
-
-        if header.get("alg") != "RS256" or not header.get("kid"):
-            raise AuthError("JWT must use RS256 with a valid kid header.")
-
-        public_key = await self.get_signing_key(str(header["kid"]))
-
-        try:
-            claims = jwt.decode(
-                token,
-                key=public_key,
-                algorithms=["RS256"],
-                audience=list(self.allowed_audiences),
-                options={"require": ["exp", "iss", "aud"]},
-            )
-        except InvalidTokenError as exc:
-            raise AuthError(f"JWT validation failed: {exc}") from exc
-
-        if claims.get("iss") not in self.valid_issuers:
-            raise AuthError("JWT issuer does not match expected tenant issuer.")
-        if claims.get("tid") != self.tenant_id:
-            raise AuthError("JWT tenant ID mismatch.")
+        claims = await self.decode_access_token(token)
 
         raw_scp = str(claims.get("scp") or "").strip()
         scopes = tuple(s for s in raw_scp.split() if s)
@@ -792,6 +817,8 @@ class EntraJWTValidator:
             if not isinstance(payload, dict) or not payload.get("access_token"):
                 raise AuthError("OBO token response missing access_token.")
             return payload
+        except (httpx.RequestError, ValueError) as exc:
+            raise AuthError("Unable to acquire a delegated token.") from exc
         finally:
             if owns_client:
                 await client.aclose()
@@ -859,6 +886,7 @@ class EntraJWTValidator:
 
 __all__ = [
     "AuthError",
+    "IdentityProviderUnavailable",
     "AuthenticatedUser",
     "AuthorizationError",
     "EntraJWTValidator",

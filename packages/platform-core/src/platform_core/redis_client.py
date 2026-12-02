@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import threading
 import time
 from typing import Any, Callable, Protocol, runtime_checkable
@@ -37,6 +38,8 @@ class RedisPipelineProtocol(Protocol):
         mapping: dict[str, Any] | None = None,
     ) -> "RedisPipelineProtocol": ...
     def hdel(self, name: str, *keys: str) -> "RedisPipelineProtocol": ...
+    def hget(self, name: str, key: str) -> "RedisPipelineProtocol": ...
+    def hgetall(self, name: str) -> "RedisPipelineProtocol": ...
     def rpush(self, name: str, *values: str | bytes) -> "RedisPipelineProtocol": ...
     def xadd(
         self,
@@ -57,6 +60,9 @@ class RedisClient(Protocol):
 
     def ping(self) -> bool: ...
     def get(self, key: str) -> str | None: ...
+    def getdel(self, key: str) -> str | None: ...
+    def replace(self, key: str, value: str) -> bool: ...
+    def compare_and_set(self, key: str, expected: str, value: str, *, ttl_seconds: int) -> bool: ...
     def set(
         self,
         key: str,
@@ -78,6 +84,9 @@ class RedisClient(Protocol):
     ) -> int: ...
     def hgetall(self, name: str) -> dict[str, str]: ...
     def hdel(self, name: str, *keys: str) -> int: ...
+    def prune_snapshot(
+        self, overlay: str, committed: str, floor: str, generation: int, candidates: dict[str, str],
+    ) -> int: ...
     def rpush(self, name: str, *values: str | bytes) -> int: ...
     def lpop(self, name: str, count: int | None = None) -> str | list[str] | None: ...
     def llen(self, name: str) -> int: ...
@@ -180,6 +189,14 @@ class _InMemoryPipeline:
         self._ops.append(("hdel", (name, *keys), {}))
         return self
 
+    def hget(self, name: str, key: str) -> "_InMemoryPipeline":
+        self._ops.append(("hget", (name, key), {}))
+        return self
+
+    def hgetall(self, name: str) -> "_InMemoryPipeline":
+        self._ops.append(("hgetall", (name,), {}))
+        return self
+
     def rpush(self, name: str, *values: str | bytes) -> "_InMemoryPipeline":
         self._ops.append(("rpush", (name, *values), {}))
         return self
@@ -254,6 +271,25 @@ class InMemoryRedisClient:
         with self._lock:
             self._purge_if_expired(key)
             return self._kv.get(key)
+
+    def getdel(self, key: str) -> str | None:
+        with self._lock:
+            value = self.get(key)
+            self.delete(key)
+            return value
+
+    def replace(self, key: str, value: str) -> bool:
+        with self._lock:
+            if self.get(key) is None:
+                return False
+            self._kv[key] = value
+            return True
+
+    def compare_and_set(self, key: str, expected: str, value: str, *, ttl_seconds: int) -> bool:
+        with self._lock:
+            if self.get(key) != expected:
+                return False
+            return bool(self.set(key, value, ex=ttl_seconds))
 
     def set(
         self,
@@ -600,6 +636,19 @@ class InMemoryRedisClient:
                 "consumers": consumers,
             }
 
+    def prune_snapshot(
+        self, overlay: str, committed: str, floor: str, generation: int, candidates: dict[str, str],
+    ) -> int:
+        with self._lock:
+            if generation < int(self.get(floor) or 0):
+                return 0
+            fields = [pk for pk, raw in candidates.items() if self.hget(overlay, pk) == raw]
+            if fields:
+                self.hdel(overlay, *fields)
+                self.hdel(committed, *fields)
+                self.set(floor, str(generation))
+            return len(fields)
+
     def pipeline(self, transaction: bool = True) -> _InMemoryPipeline:
         del transaction
         return _InMemoryPipeline(self)
@@ -628,6 +677,7 @@ class LiveRedisClient:
             conn_kwargs["password"] = password
         if parsed.scheme == "rediss":
             conn_kwargs["ssl_cert_reqs"] = "required"
+            conn_kwargs["ssl_check_hostname"] = True
             if ssl_ca_certs:
                 conn_kwargs["ssl_ca_certs"] = ssl_ca_certs
         self._client: redis.Redis = redis.Redis.from_url(url, **conn_kwargs)
@@ -641,6 +691,19 @@ class LiveRedisClient:
 
     def get(self, key: str) -> str | None:
         return self._client.get(key)
+
+    def getdel(self, key: str) -> str | None:
+        return self._client.getdel(key)
+
+    def replace(self, key: str, value: str) -> bool:
+        return bool(self._client.set(key, value, xx=True, keepttl=True))
+
+    def compare_and_set(self, key: str, expected: str, value: str, *, ttl_seconds: int) -> bool:
+        return bool(self._client.eval(
+            "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
+            "redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1",
+            1, key, expected, value, ttl_seconds,
+        ))
 
     def set(
         self,
@@ -756,6 +819,29 @@ class LiveRedisClient:
             return 0
         return int(self._client.xdel(name, *ids))
 
+    def prune_snapshot(
+        self, overlay: str, committed: str, floor: str, generation: int, candidates: dict[str, str],
+    ) -> int:
+        args = [item for pair in candidates.items() for item in pair]
+        return int(self._client.eval(
+            """
+            local generation = tonumber(ARGV[1])
+            local floor = tonumber(redis.call('GET', KEYS[3]) or '0')
+            if generation < floor then return 0 end
+            local count = 0
+            for i = 2, #ARGV, 2 do
+                if redis.call('HGET', KEYS[1], ARGV[i]) == ARGV[i + 1] then
+                    redis.call('HDEL', KEYS[1], ARGV[i])
+                    redis.call('HDEL', KEYS[2], ARGV[i])
+                    count = count + 1
+                end
+            end
+            if count > 0 then redis.call('SET', KEYS[3], ARGV[1]) end
+            return count
+            """,
+            3, overlay, committed, floor, generation, *args,
+        ))
+
     def pipeline(self, transaction: bool = True) -> Any:
         return self._client.pipeline(transaction=transaction)
 
@@ -768,8 +854,16 @@ def get_redis_client(
     ssl_ca_certs: str | None = None,
 ) -> RedisClient:
     """Return a configured ``LiveRedisClient`` or dev/test ``InMemoryRedisClient``."""
+    environment = get_environment()
     resolved_url = (url if url is not None else get_redis_url()).strip()
     if resolved_url:
+        parsed = urlparse(resolved_url)
+        password = password or os.getenv("REDIS_PASSWORD")
+        if environment != "development" and (
+            parsed.scheme != "rediss" or not parsed.hostname or parsed.query
+            or not (password or parsed.password)
+        ):
+            raise ConfigError("REDIS_URL must use authenticated Redis over TLS outside development.")
         return LiveRedisClient(
             resolved_url,
             password=password,
@@ -779,13 +873,13 @@ def get_redis_client(
     use_memory = (
         allow_in_memory_fallback
         if allow_in_memory_fallback is not None
-        else get_environment() == "development"
+        else environment == "development"
     )
-    if use_memory:
+    if use_memory and environment == "development":
         return InMemoryRedisClient()
 
     raise ConfigError(
-        f"REDIS_URL is required in environment '{get_environment()}'."
+        f"REDIS_URL is required in environment '{environment}'."
     )
 
 

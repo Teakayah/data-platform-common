@@ -38,6 +38,11 @@ on:
         required: false
         type: string
         default: "tests/ -q"
+      live-redis:
+        description: Install a disposable Redis server for integration tests
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,6 +53,9 @@ jobs:
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
+    env:
+      CONSTRAINTS: ${{ inputs.constraints-file }}
+      REQUIREMENTS: ${{ inputs.requirements-file }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,45 +64,64 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ inputs.python-version }}
-          cache: pip
+
+      - name: Install Redis and Helm for the foundation integration tests
+        if: inputs.live-redis
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+
+      - uses: azure/setup-helm@v4
+        if: inputs.live-redis
+        with:
+          version: v3.22.1
 
       - name: Install dependencies and security/lint tools
         run: |
           python -m pip install --upgrade pip
-          if [ -n "${{ inputs.requirements-file }}" ] && [ -f "${{ inputs.requirements-file }}" ]; then
-            if [ -f "${{ inputs.constraints-file }}" ]; then
-              pip install -r "${{ inputs.requirements-file }}" -c "${{ inputs.constraints-file }}"
-            else
-              pip install -r "${{ inputs.requirements-file }}"
-            fi
+          if [ -n "$REQUIREMENTS" ]; then
+            pip install -r "$REQUIREMENTS" -c "$CONSTRAINTS"
           fi
           if [ -f "packages/platform-core/pyproject.toml" ]; then
-            pip install -e packages/platform-core -c "${{ inputs.constraints-file }}"
+            pip install -e 'packages/platform-core[databricks]' -c "$CONSTRAINTS"
           fi
           if [ -f "packages/platform-ui/pyproject.toml" ]; then
-            pip install -e packages/platform-ui -c "${{ inputs.constraints-file }}"
+            pip install -e packages/platform-ui -c "$CONSTRAINTS"
           fi
-          pip install ruff bandit pip-audit pytest
+          pip install -c "$CONSTRAINTS" ruff bandit pip-audit pytest pytest-cov jsonschema pyyaml
 
       - name: Lint with Ruff
         run: ruff check .
 
       - name: Security SAST with Bandit (blocking)
-        run: bandit -r ${{ inputs.bandit-targets }} -ll -ii -x "**/tests/**"
+        env:
+          BANDIT_TARGETS: ${{ inputs.bandit-targets }}
+        run: |
+          read -r -a targets <<< "$BANDIT_TARGETS"
+          bandit -r -ll -ii -x "**/tests/**" "${targets[@]}"
 
       - name: Dependency vulnerability scan with pip-audit (blocking)
-        run: pip-audit --strict
+        run: |
+          manifest=$(mktemp)
+          trap 'rm -f "$manifest"' EXIT
+          # Audit the resolved third-party environment, excluding local editable projects.
+          python -m pip freeze --exclude-editable > "$manifest"
+          pip-audit --strict --no-deps --disable-pip -r "$manifest"
 
       - name: Verify EN/FR locale parity
+        env:
+          LOCALE_DIR: ${{ inputs.locale-dir }}
         run: |
           python - <<'PY'
           import json
+          import os
           from pathlib import Path
 
-          locale_dir = Path("${{ inputs.locale-dir }}")
+          locale_dir = Path(os.environ["LOCALE_DIR"])
           en_path = locale_dir / "en.json"
           fr_path = locale_dir / "fr.json"
-          if en_path.exists() and fr_path.exists():
+          if en_path.exists() or fr_path.exists():
+              assert en_path.is_file() and fr_path.is_file(), "Both en.json and fr.json are required."
               def flatten(d, prefix=""):
                   out = {}
                   for k, v in d.items():
@@ -113,4 +140,26 @@ jobs:
           PY
 
       - name: Run pytest suite
-        run: python -m pytest ${{ inputs.pytest-args }}
+        env:
+          PYTEST_ARGS: ${{ inputs.pytest-args }}
+        run: |
+          python - <<'PY'
+          import os
+          import shlex
+          import sys
+
+          args = shlex.split(os.environ["PYTEST_ARGS"])
+          os.execv(sys.executable, [
+              sys.executable, "-m", "pytest", "--junitxml=junit.xml",
+              "--cov", "--cov-report=xml:coverage.xml", *args,
+          ])
+          PY
+
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-test-evidence
+          path: |
+            ${{ inputs.working-directory }}/junit.xml
+            ${{ inputs.working-directory }}/coverage.xml

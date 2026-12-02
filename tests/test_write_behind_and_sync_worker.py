@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from platform_core.db import ReadOnlyDuckDBManager, build_snapshot_db
-from platform_core.outbox import WriteBehindStore
+from platform_core.outbox import SnapshotOutOfDate, WriteBehindStore
+from platform_core.preferences import THEME_PREFERENCES_TABLE, ThemePreferenceStore
 from platform_core.redis_client import InMemoryRedisClient
 from platform_core.sync_worker import (
     DatabricksSQLWarehouseSink,
@@ -15,6 +16,31 @@ from platform_core.sync_worker import (
     PlatformSyncWorker,
     validate_identifier,
 )
+
+
+def test_theme_preferences_survive_snapshot_rehydration_and_isolate_users(tmp_path: Path) -> None:
+    redis = InMemoryRedisClient()
+    snapshot = ReadOnlyDuckDBManager()
+    alice = ThemePreferenceStore(WriteBehindStore(redis), snapshot, principal_id="tenant:alice")
+    assert alice.load() is None
+    alice.save("dark")
+    bob = ThemePreferenceStore(WriteBehindStore(redis), snapshot, principal_id="tenant:bob")
+    assert bob.load() is None
+    bob.save("light")
+    assert alice.load() == "dark"
+
+    worker = PlatformSyncWorker(redis_client=redis, sink=InMemoryWarehouseSink())
+    assert worker.drain_once().acked == 2
+    rebuilt = worker.rebuild_ro_snapshot(tmp_path / "preferences.duckdb", [THEME_PREFERENCES_TABLE])
+    assert rebuilt.pruned_counts == {THEME_PREFERENCES_TABLE: 2}
+    with pytest.raises(SnapshotOutOfDate):
+        alice.load()
+    snapshot.swap_snapshot(rebuilt.snapshot_path)
+    try:
+        assert alice.load() == "dark"
+        assert bob.load() == "light"
+    finally:
+        snapshot.close()
 
 
 def test_multi_replica_write_behind_sync_dlq_and_ro_snapshot_rebuild(tmp_path: Path) -> None:
@@ -64,11 +90,11 @@ def test_multi_replica_write_behind_sync_dlq_and_ro_snapshot_rebuild(tmp_path: P
     assert by_id_b["t3"]["owner"] == "hr"
 
     # Sync worker drains to warehouse sink (transient failure across batch+isolation first, then succeeds)
-    sink = InMemoryWarehouseSink(initial_tables={"datasets": initial_rows}, fail_next_n=4)
+    sink = InMemoryWarehouseSink(initial_tables={"datasets": initial_rows}, fail_next_n=2)
     worker = PlatformSyncWorker(redis_client=redis_client, sink=sink, outbox=outbox_a, max_attempts=3)
 
     r_retry = worker.drain_once()
-    assert r_retry.retried == 3
+    assert r_retry.retried == 1
     assert r_retry.acked == 0
 
     r_ok = worker.drain_once()
@@ -80,7 +106,7 @@ def test_multi_replica_write_behind_sync_dlq_and_ro_snapshot_rebuild(tmp_path: P
         "datasets",
         "id",
         {"id": "t4", "name": "PostWatermark", "owner": "it"},
-        updated_at="2026-12-01T10:15:00+00:00",
+        updated_at="2026-12-01T09:15:00+00:00",
     )
 
     # Rebuild RO snapshot at 10:10:00 (versioned file avoids same-process DuckDB path cache) and swap both replicas
@@ -91,6 +117,8 @@ def test_multi_replica_write_behind_sync_dlq_and_ro_snapshot_rebuild(tmp_path: P
         duckdb_manager=replica_a_db,
         watermark_iso="2026-12-01T10:10:00+00:00",
     )
+    with pytest.raises(SnapshotOutOfDate):
+        outbox_b.read_merged("datasets", replica_b_db.read_table("datasets"), "id")
     replica_b_db.swap_snapshot(snapshot_v2)
 
     assert rebuild.table_counts["datasets"] == 2  # t1 and t3
@@ -98,7 +126,8 @@ def test_multi_replica_write_behind_sync_dlq_and_ro_snapshot_rebuild(tmp_path: P
     assert "t4" in redis_client.hgetall("overlay:datasets")
     assert "t1" not in redis_client.hgetall("overlay:datasets")
 
-    final_b = outbox_b.read_merged("datasets", replica_b_db.read_table("datasets"), "id")
+    rows, generation = replica_b_db.read_table_with_generation("datasets")
+    final_b = outbox_b.read_merged("datasets", rows, "id", snapshot_generation=generation)
     assert {r["id"] for r in final_b} == {"t1", "t3", "t4"}
 
     replica_a_db.close()
@@ -135,6 +164,43 @@ def test_sync_worker_moves_poison_row_to_dlq() -> None:
     assert len(worker.inspect_dlq()) == 1
     assert worker.inspect_dlq()[0]["pk_value"] == "poison-1"
     assert sink.tables["datasets"]["good-1"]["name"] == "Valid"
+
+
+def test_snapshot_pruning_preserves_concurrent_updates_and_pending_revocations(tmp_path):
+    redis_client = InMemoryRedisClient()
+    outbox = WriteBehindStore(redis_client)
+
+    class ConcurrentWriteSink(InMemoryWarehouseSink):
+        def fetch_table_rows(self, table):
+            rows = super().fetch_table_rows(table)
+            outbox.write_upsert("grants", "id", {"id": "scope-a", "active": False})
+            return rows
+
+    sink = ConcurrentWriteSink()
+    worker = PlatformSyncWorker(redis_client=redis_client, sink=sink, outbox=outbox)
+    outbox.write_upsert("grants", "id", {"id": "scope-a", "active": True})
+    assert worker.drain_once().acked == 1
+    result = worker.rebuild_ro_snapshot(tmp_path / "grants.duckdb", ["grants"])
+    assert result.pruned_counts == {"grants": 0}
+    with_snapshot = ReadOnlyDuckDBManager(result.snapshot_path)
+    try:
+        rows, generation = with_snapshot.read_table_with_generation("grants")
+        assert outbox.read_merged(
+            "grants", rows, "id", snapshot_generation=generation,
+        ) == [{"id": "scope-a", "active": False}]
+    finally:
+        with_snapshot.close()
+
+
+def test_invalid_entry_does_not_block_the_consumer_group():
+    redis_client = InMemoryRedisClient()
+    outbox = WriteBehindStore(redis_client)
+    worker = PlatformSyncWorker(redis_client=redis_client, sink=InMemoryWarehouseSink(), outbox=outbox)
+    redis_client.xadd("stream:pending_sync", {"payload_json": "invalid"})
+    outbox.write_upsert("datasets", "id", {"id": "valid", "name": "Current"})
+    result = worker.drain_once()
+    assert (result.acked, result.dlq) == (1, 1)
+    assert worker.inspect_dlq()[0]["error"] == "InvalidOutboxEntry"
 
 
 def test_databricks_sink_identifier_whitelist_and_parameterized_sql() -> None:

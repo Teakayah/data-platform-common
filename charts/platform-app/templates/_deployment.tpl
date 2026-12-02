@@ -1,7 +1,9 @@
 {{- define "platform-app.deployment" -}}
 {{- $component := default "app" .component -}}
 {{- $isSyncWorker := eq $component "sync-worker" -}}
+{{- if or (not $isSyncWorker) .Values.syncWorker.enabled -}}
 {{- $replicas := ternary 1 (default 1 .Values.replicas) $isSyncWorker -}}
+{{- $defaultImage := ternary .Values.syncWorker.image .Values.image $isSyncWorker -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -37,7 +39,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: {{ $component }}
-          image: {{ include "platform-app.image" (default .Values.image .image) }}
+          image: {{ include "platform-app.image" (default $defaultImage .image) }}
           imagePullPolicy: {{ default "IfNotPresent" .Values.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -52,7 +54,7 @@ spec:
           {{- if not $isSyncWorker }}
           ports:
             - name: http
-              containerPort: {{ default 8000 .port }}
+              containerPort: {{ default .Values.service.targetPort .port }}
               protocol: TCP
           {{- end }}
           # Explicit env / secretKeyRef only (no envFrom)
@@ -80,11 +82,22 @@ spec:
                   name: {{ .Values.redis.auth.existingSecret }}
                   key: {{ default "password" .Values.redis.auth.existingSecretKey }}
             {{- end }}
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.redis.urlSecret.name | quote }}
+                  key: {{ .Values.redis.urlSecret.key | quote }}
             {{- range $k, $v := .Values.config }}
+            {{- if has $k (list "ENVIRONMENT" "ENABLE_MOCK_AUTH" "TENANT_ID" "CLIENT_ID" "API_AUDIENCE" "REDIS_PASSWORD" "REDIS_URL") }}
+            {{- fail (printf "config.%s is managed by the platform chart" $k) }}
+            {{- end }}
             - name: {{ $k }}
               value: {{ $v | quote }}
             {{- end }}
             {{- range $k, $ref := .Values.secrets }}
+            {{- if or (has $k (list "ENVIRONMENT" "ENABLE_MOCK_AUTH" "TENANT_ID" "CLIENT_ID" "API_AUDIENCE" "REDIS_PASSWORD" "REDIS_URL")) (hasKey $.Values.config $k) }}
+            {{- fail (printf "secrets.%s duplicates an environment variable" $k) }}
+            {{- end }}
             - name: {{ $k }}
               valueFrom:
                 secretKeyRef:
@@ -107,12 +120,15 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 10
           {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - name: tmp-dir
               mountPath: /tmp
             {{- if .Values.persistence.enabled }}
             - name: data-volume
               mountPath: {{ default "/var/data/snapshots" .Values.persistence.mountPath }}
+              readOnly: {{ not $isSyncWorker }}
             {{- end }}
       volumes:
         - name: tmp-dir
@@ -122,4 +138,5 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "platform-app.fullname" . }}
         {{- end }}
+{{- end -}}
 {{- end -}}

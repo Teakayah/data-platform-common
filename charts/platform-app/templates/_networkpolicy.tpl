@@ -19,6 +19,11 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Release.Namespace }}
+        {{- if and .Values.ingress.enabled (ne .Values.ingress.controllerNamespace .Release.Namespace) }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.ingress.controllerNamespace | quote }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ default 8000 .Values.service.targetPort }}

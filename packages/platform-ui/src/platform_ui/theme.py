@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol
 
 import httpx
 import streamlit as st
@@ -46,18 +46,27 @@ def is_airgapped_mode() -> bool:
     return os.getenv("AIRGAPPED_MODE", "").strip().lower() == "true"
 
 
-def get_theme_mode(default: str = "system") -> str:
-    """Return current theme mode (``system``, ``light``, or ``dark``) from Streamlit session_state."""
-    val = str(st.session_state.get("_platform_theme_mode", default)).strip().lower()
+class ThemePreferences(Protocol):
+    def load(self) -> str | None: ...
+    def save(self, mode: str) -> None: ...
+
+
+def get_theme_mode(default: str = "system", *, preferences: ThemePreferences | None = None) -> str:
+    """Load the signed-in user's saved theme, or use Streamlit session state."""
+    mode = (preferences.load() or default) if preferences is not None else st.session_state.get("_platform_theme_mode", default)
+    val = str(mode).strip().lower()
     return val if val in ALLOWED_THEME_MODES else "system"
 
 
-def set_theme_mode(mode: str) -> str:
-    """Validate and persist theme mode in Streamlit ``session_state``."""
+def set_theme_mode(mode: str, *, preferences: ThemePreferences | None = None) -> str:
+    """Validate and persist theme mode through the configured preference store."""
     normalized = str(mode or "system").strip().lower()
     if normalized not in ALLOWED_THEME_MODES:
         raise ValueError(f"Invalid theme mode: {mode!r}. Expected one of {ALLOWED_THEME_MODES}.")
-    st.session_state["_platform_theme_mode"] = normalized
+    if preferences is not None:
+        preferences.save(normalized)
+    else:
+        st.session_state["_platform_theme_mode"] = normalized
     return normalized
 
 
@@ -209,12 +218,14 @@ def inject_theme_css(
     brand_profile: Mapping[str, Any] | None = None,
     *,
     theme_mode: str | None = None,
+    theme_preferences: ThemePreferences | None = None,
     airgapped: bool | None = None,
 ) -> str:
     """Inject Editorial CSS variables into the active Streamlit page."""
-    resolved_mode = theme_mode or get_theme_mode()
+    profile = normalize_brand_profile(brand_profile or DEFAULT_BRAND_PROFILE)
+    resolved_mode = theme_mode or get_theme_mode(profile["default_theme_mode"], preferences=theme_preferences)
     css = build_theme_css(
-        brand_profile,
+        profile,
         theme_mode=resolved_mode,
         airgapped=airgapped,
     )

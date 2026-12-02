@@ -42,6 +42,8 @@ def build_snapshot_db(
     path: str | Path,
     tables_dict: Mapping[str, Sequence[Mapping[str, Any]]],
     watermark_iso: str,
+    *,
+    generation: int = 0,
 ) -> Path:
     """Build a fresh DuckDB snapshot atomically via temp file + ``os.replace``."""
     target = Path(path)
@@ -51,12 +53,13 @@ def build_snapshot_db(
     conn = duckdb.connect(str(tmp_path), read_only=False)
     try:
         conn.execute(
-            f"CREATE TABLE {META_TABLE} (key VARCHAR PRIMARY KEY, value VARCHAR)"
+            "CREATE TABLE _platform_meta (key VARCHAR PRIMARY KEY, value VARCHAR)"
         )
         conn.execute(
-            f"INSERT INTO {META_TABLE} (key, value) VALUES (?, ?)",
+            "INSERT INTO _platform_meta (key, value) VALUES (?, ?)",
             ["watermark_iso", watermark_iso],
         )
+        conn.execute("INSERT INTO _platform_meta VALUES (?, ?)", ["generation", str(generation)])
 
         for table_name, rows in tables_dict.items():
             q_table = _quote_ident(table_name)
@@ -83,7 +86,8 @@ def build_snapshot_db(
             conn.execute(f"CREATE TABLE {q_table} ({', '.join(col_defs)})")
             placeholders = ", ".join(["?"] * len(columns))
             col_list_sql = ", ".join(_quote_ident(c) for c in columns)
-            insert_sql = f"INSERT INTO {q_table} ({col_list_sql}) VALUES ({placeholders})"
+            # Names are validated above and every value uses a parameter.
+            insert_sql = f"INSERT INTO {q_table} ({col_list_sql}) VALUES ({placeholders})"  # nosec B608
             for row in row_list:
                 conn.execute(insert_sql, [row.get(c) for c in columns])
     finally:
@@ -106,6 +110,7 @@ class ReadOnlyDuckDBManager:
         self._path: Path | None = None
         self._conn: duckdb.DuckDBPyConnection | None = None
         self._watermark_iso: str | None = watermark_iso
+        self._generation = 0
         if snapshot_path is not None:
             self.swap_snapshot(snapshot_path, watermark_iso=watermark_iso)
 
@@ -119,10 +124,10 @@ class ReadOnlyDuckDBManager:
         with self._lock:
             return self._watermark_iso
 
-    def _read_watermark(self, conn: duckdb.DuckDBPyConnection) -> str | None:
+    def _read_metadata(self, conn: duckdb.DuckDBPyConnection, key: str) -> str | None:
         try:
             row = conn.execute(
-                f"SELECT value FROM {META_TABLE} WHERE key = 'watermark_iso'"
+                "SELECT value FROM _platform_meta WHERE key = ?", [key],
             ).fetchone()
             return str(row[0]) if row and row[0] is not None else None
         except duckdb.Error:
@@ -144,12 +149,14 @@ class ReadOnlyDuckDBManager:
                 self._conn = None
 
             new_conn = duckdb.connect(str(resolved), read_only=True)
-            detected_watermark = watermark_iso or self._read_watermark(new_conn)
+            detected_watermark = watermark_iso or self._read_metadata(new_conn, "watermark_iso")
+            generation = int(self._read_metadata(new_conn, "generation") or 0)
 
             old_conn = self._conn
             self._conn = new_conn
             self._path = resolved
             self._watermark_iso = detected_watermark
+            self._generation = generation
 
             if old_conn is not None:
                 old_conn.close()
@@ -186,7 +193,8 @@ class ReadOnlyDuckDBManager:
             if self._conn is None:
                 return []
             try:
-                return self.query_dicts(f"SELECT * FROM {q_table}")
+                # _quote_ident validates the table name.
+                return self.query_dicts(f"SELECT * FROM {q_table}")  # nosec B608
             except duckdb.Error:
                 return []
 
@@ -196,6 +204,25 @@ class ReadOnlyDuckDBManager:
                 self._conn.close()
                 self._conn = None
                 self._path = None
+                self._generation = 0
+
+    def read_table_with_generation(self, table: str) -> tuple[list[dict[str, Any]], int]:
+        """Capture a table and its snapshot generation under the same lock."""
+        with self._lock:
+            return self.read_table(table), self._generation
+
+    def read_row_with_generation(
+        self, table: str, pk_field: str, pk_value: str,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Capture rows for a single primary key and their snapshot generation."""
+        q_table = _quote_ident(table)
+        q_pk = _quote_ident(pk_field)
+        with self._lock:
+            try:
+                # Names are validated above. The primary key value is bound.
+                return self.query_dicts(f"SELECT * FROM {q_table} WHERE {q_pk} = ?", [pk_value]), self._generation  # nosec B608
+            except duckdb.CatalogException:
+                return [], self._generation
 
 
 __all__ = [

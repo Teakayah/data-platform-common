@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: "values.yaml"
+      values-prefix:
+        description: Optional dependency prefix for release values, including the trailing dot
+        required: false
+        type: string
+        default: ""
       dockerfile:
         description: Path to Python 3.11 multi-stage Dockerfile
         required: false
@@ -53,8 +58,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  security-events: write
 
 jobs:
   helm-lint-and-schema:
@@ -65,31 +68,20 @@ jobs:
 
       - name: Set up Helm
         uses: azure/setup-helm@v4
+        with:
+          version: v3.22.1
 
       - name: Helm lint and template check
+        env:
+          CHART_PATH: ${{ inputs.chart-path }}
+          VALUES_FILE: ${{ inputs.values-file }}
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+          HELM_VALUES_PREFIX: ${{ inputs.values-prefix }}
         run: |
-          helm dependency build "${{ inputs.chart-path }}" || true
-          helm lint "${{ inputs.chart-path }}" -f "${{ inputs.chart-path }}/${{ inputs.values-file }}"
-          helm template test-release "${{ inputs.chart-path }}" -f "${{ inputs.chart-path }}/${{ inputs.values-file }}" > /dev/null
-
-      - name: Validate values against values.schema.json
-        run: |
-          python -m pip install jsonschema pyyaml
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          import yaml
-          from jsonschema import validate
-
-          chart = Path("${{ inputs.chart-path }}")
-          schema_file = chart / "values.schema.json"
-          values_file = chart / "${{ inputs.values-file }}"
-          if schema_file.exists() and values_file.exists():
-              schema = json.loads(schema_file.read_text(encoding="utf-8"))
-              values = yaml.safe_load(values_file.read_text(encoding="utf-8")) or {}
-              validate(instance=values, schema=schema)
-              print("Helm values.schema.json validation OK")
-          PY
+          environment="${HELM_VALUES_PREFIX}environment=$DEPLOY_ENVIRONMENT"
+          helm dependency build "$CHART_PATH"
+          helm lint --strict "$CHART_PATH" -f "$CHART_PATH/$VALUES_FILE" --set-string "$environment"
+          helm template test-release "$CHART_PATH" -f "$CHART_PATH/$VALUES_FILE" --set-string "$environment" > /dev/null
 
   build-scan-and-deploy:
     needs: helm-lint-and-schema
@@ -97,26 +89,43 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate publication settings
+        id: publication
+        env:
+          IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+          DEPLOY: ${{ inputs.deploy }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          if [[ ! "$IMAGE_REPOSITORY" =~ ^ghcr\.io/[a-z0-9._/-]+$ ]]; then
+            echo "::error::Expected a lowercase GHCR repository."
+            exit 1
+          fi
+          if [[ -n "$REGISTRY_USERNAME" && -n "$REGISTRY_PASSWORD" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$DEPLOY" == "true" || -n "$REGISTRY_USERNAME$REGISTRY_PASSWORD" ]]; then
+            echo "::error::Both GHCR credentials are required to publish or deploy."
+            exit 1
+          fi
+          if [[ "$DEPLOY" == "true" && -z "$KUBECONFIG_B64" ]]; then
+            echo "::error::KUBECONFIG_B64 is required when deploying."
+            exit 1
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to container registry
-        if: secrets.REGISTRY_PASSWORD != ''
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ secrets.REGISTRY_USERNAME }}
-          password: ${{ secrets.REGISTRY_PASSWORD }}
-
       - name: Build Python 3.11 multi-stage image
-        id: build
         uses: docker/build-push-action@v6
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
-          push: ${{ secrets.REGISTRY_PASSWORD != '' }}
-          load: ${{ secrets.REGISTRY_PASSWORD == '' }}
+          push: false
+          load: true
           tags: ${{ inputs.image-repository }}:${{ github.sha }}
           build-args: |
             PYTHON_VERSION=3.11
@@ -124,30 +133,67 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Run Trivy vulnerability scan (blocking on HIGH/CRITICAL)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ inputs.image-repository }}:${{ github.sha }}
           format: table
           exit-code: "1"
-          ignore-unfixed: true
           severity: CRITICAL,HIGH
 
+      - name: Log in to container registry
+        if: steps.publication.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Publish the scanned image and capture its registry digest
+        if: steps.publication.outputs.enabled == 'true'
+        id: publish
+        env:
+          IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+        run: |
+          tag="$IMAGE_REPOSITORY:$GITHUB_SHA"
+          push_output=$(docker push "$tag")
+          printf '%s\n' "$push_output"
+          digest=$(printf '%s\n' "$push_output" | sed -nE 's/^.*digest: (sha256:[0-9a-f]{64}) size:.*$/\1/p' | tail -n 1)
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::GHCR did not return an image digest."
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Deploy digest-pinned Helm release
-        if: inputs.deploy && secrets.KUBECONFIG_B64 != ''
+        if: inputs.deploy
         uses: azure/setup-helm@v4
+        with:
+          version: v3.22.1
       - name: Execute Helm upgrade with immutable image digest
-        if: inputs.deploy && secrets.KUBECONFIG_B64 != ''
+        if: inputs.deploy
         env:
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          RELEASE_NAME: ${{ inputs.release-name }}
+          CHART_PATH: ${{ inputs.chart-path }}
+          NAMESPACE: ${{ inputs.namespace }}
+          VALUES_FILE: ${{ inputs.values-file }}
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+          HELM_VALUES_PREFIX: ${{ inputs.values-prefix }}
+          IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
         run: |
-          mkdir -p ~/.kube
-          echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
-          chmod 600 ~/.kube/config
-          helm upgrade --install "${{ inputs.release-name }}" "${{ inputs.chart-path }}" \
-            --namespace "${{ inputs.namespace }}" \
+          KUBECONFIG=$(mktemp)
+          export KUBECONFIG
+          trap 'rm -f "$KUBECONFIG"' EXIT
+          chmod 600 "$KUBECONFIG"
+          printf '%s' "$KUBECONFIG_B64" | base64 --decode > "$KUBECONFIG"
+          unset KUBECONFIG_B64
+          helm dependency build "$CHART_PATH"
+          helm upgrade --install "$RELEASE_NAME" "$CHART_PATH" \
+            --namespace "$NAMESPACE" \
             --create-namespace \
-            -f "${{ inputs.chart-path }}/${{ inputs.values-file }}" \
-            --set environment="${{ inputs.environment }}" \
-            --set image.repository="${{ inputs.image-repository }}" \
-            --set image.digest="${{ steps.build.outputs.digest }}" \
-            --wait --timeout 5m
+            -f "$CHART_PATH/$VALUES_FILE" \
+            --set-string "${HELM_VALUES_PREFIX}environment=$DEPLOY_ENVIRONMENT" \
+            --set-string "${HELM_VALUES_PREFIX}image.repository=$IMAGE_REPOSITORY" \
+            --set-string "${HELM_VALUES_PREFIX}image.digest=$IMAGE_DIGEST" \
+            --atomic --timeout 5m

@@ -1,0 +1,15 @@
+name: Verify shared platform
+
+on:
+  push:
+    branches: [main, feat/common-platform]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/reusable-python-ci.yml
+    with:
+      live-redis: true

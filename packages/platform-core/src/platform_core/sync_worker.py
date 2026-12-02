@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -40,6 +40,7 @@ class SyncOperation:
     actor: str = ""
     correlation_id: str = ""
     attempts: int = 0
+    revision: str = ""
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,7 @@ class SnapshotRebuildResult:
     watermark_iso: str
     table_counts: dict[str, int]
     pruned_counts: dict[str, int]
+    generation: int
 
 
 @runtime_checkable
@@ -174,14 +176,16 @@ class DatabricksSQLWarehouseSink:
         non_pk_cols = [c for c in cols if c != pk]
         if non_pk_cols:
             update_clause = ", ".join(f"target.`{c}` = source.`{c}`" for c in non_pk_cols)
-            matched_sql = f"WHEN MATCHED THEN UPDATE SET {update_clause} "
+            # Column identifiers above have already been validated.
+            matched_sql = f"WHEN MATCHED THEN UPDATE SET {update_clause} "  # nosec B608
         else:
             matched_sql = ""
         insert_cols = ", ".join(f"`{c}`" for c in cols)
         insert_vals = ", ".join(f"source.`{c}`" for c in cols)
 
+        # Only validated identifiers are interpolated. Row values use parameters.
         sql = (
-            f"MERGE INTO {fq_table} AS target "
+            f"MERGE INTO {fq_table} AS target "  # nosec B608
             f"USING (SELECT {select_exprs}) AS source "
             f"ON target.`{pk}` = source.`{pk}` "
             f"{matched_sql}"
@@ -194,7 +198,8 @@ class DatabricksSQLWarehouseSink:
         """Build a strictly whitelisted, parameterized ``DELETE FROM`` statement."""
         fq_table = self._fq_table(table)
         pk = validate_identifier(pk_field, kind="column")
-        sql = f"DELETE FROM {fq_table} WHERE `{pk}` = ?"
+        # The identifiers above have already been validated.
+        sql = f"DELETE FROM {fq_table} WHERE `{pk}` = ?"  # nosec B608
         return sql, [pk_value]
 
     def apply_batch(self, operations: Sequence[SyncOperation]) -> None:
@@ -224,7 +229,8 @@ class DatabricksSQLWarehouseSink:
         conn = self._get_connection()
         try:
             with conn.cursor() as cursor:
-                cursor.execute(f"SELECT * FROM {fq_table}")
+                # _fq_table validates each identifier in the table name.
+                cursor.execute(f"SELECT * FROM {fq_table}")  # nosec B608
                 cols = [desc[0] for desc in (cursor.description or ())]
                 return [dict(zip(cols, row)) for row in cursor.fetchall()]
         finally:
@@ -273,17 +279,26 @@ class PlatformSyncWorker:
     def _parse_entry(stream_id: str, fields: Mapping[str, str]) -> SyncOperation:
         payload_raw = fields.get("payload_json", "{}")
         payload = json.loads(payload_raw) if payload_raw else {}
+        op = fields["op"]
+        table = validate_identifier(fields["table"], kind="table")
+        pk_field = validate_identifier(fields["pk_field"], kind="column")
+        pk_value = fields["pk_value"]
+        if op not in {"upsert", "delete"} or not isinstance(payload, dict):
+            raise ValueError("Invalid outbox operation.")
+        if pk_field not in payload or payload[pk_field] is None or str(payload[pk_field]) != pk_value:
+            raise ValueError("Outbox primary key does not match payload.")
         return SyncOperation(
             stream_id=stream_id,
-            op=str(fields.get("op") or "upsert"),
-            table=str(fields["table"]),
-            pk_field=str(fields["pk_field"]),
-            pk_value=str(fields["pk_value"]),
-            payload=payload if isinstance(payload, dict) else {},
+            op=op,
+            table=table,
+            pk_field=pk_field,
+            pk_value=pk_value,
+            payload=payload,
             updated_at=str(fields.get("updated_at") or ""),
             actor=str(fields.get("actor") or ""),
             correlation_id=str(fields.get("correlation_id") or ""),
             attempts=int(fields.get("attempts") or 0),
+            revision=fields.get("revision", ""),
         )
 
     def _read_entries(self, count: int) -> list[tuple[str, dict[str, str]]]:
@@ -320,22 +335,32 @@ class PlatformSyncWorker:
         prev = self.redis.hget(self._attempts_hash, op.stream_id)
         attempts = (int(prev) if prev is not None else op.attempts) + 1
         if attempts >= self.max_attempts:
-            dlq_fields = {
-                **raw_fields,
-                "source_stream_id": op.stream_id,
-                "attempts": str(attempts),
-                "error": str(exc)[:500],
-                "failed_at": utc_now_iso(),
-            }
-            with self.redis.pipeline(transaction=True) as pipe:
-                pipe.xadd(self.dlq_stream, dlq_fields)
-                pipe.hdel(self._attempts_hash, op.stream_id)
-                pipe.xack(self.stream_name, self.group_name, op.stream_id)
-                pipe.execute()
+            self._dead_letter(op.stream_id, raw_fields, type(exc).__name__, attempts)
             return True
 
         self.redis.hset(self._attempts_hash, op.stream_id, str(attempts))
         return False
+
+    def _dead_letter(self, stream_id: str, fields: dict[str, str], error: str, attempts: int) -> None:
+        with self.redis.pipeline(transaction=True) as pipe:
+            pipe.xadd(self.dlq_stream, {
+                **fields, "source_stream_id": stream_id, "attempts": str(attempts),
+                "error": error, "failed_at": utc_now_iso(),
+            })
+            pipe.hdel(self._attempts_hash, stream_id)
+            pipe.xack(self.stream_name, self.group_name, stream_id)
+            pipe.execute()
+
+    def _ack_committed(self, ops: Sequence[SyncOperation]) -> list[str]:
+        ids = [op.stream_id for op in ops]
+        with self.redis.pipeline(transaction=True) as pipe:
+            for op in ops:
+                if op.revision:
+                    pipe.hset(self.outbox.committed_key(op.table), op.pk_value, op.revision)
+            pipe.xack(self.stream_name, self.group_name, *ids)
+            pipe.hdel(self._attempts_hash, *ids)
+            pipe.execute()
+        return ids
 
     def drain_once(self, count: int = 50) -> DrainResult:
         """Consume up to ``count`` events, commit to warehouse, XACK only after commit, retry/DLQ failures."""
@@ -346,35 +371,39 @@ class PlatformSyncWorker:
 
         ops: list[SyncOperation] = []
         raw_by_id: dict[str, dict[str, str]] = {}
+        dlq_ids: list[str] = []
         for stream_id, fields in raw_entries:
             raw_by_id[stream_id] = dict(fields)
-            ops.append(self._parse_entry(stream_id, fields))
+            try:
+                ops.append(self._parse_entry(stream_id, fields))
+            except (KeyError, ValueError, TypeError):
+                self._dead_letter(stream_id, dict(fields), "InvalidOutboxEntry", 1)
+                dlq_ids.append(stream_id)
+
+        if not ops:
+            return DrainResult(dlq=len(dlq_ids), dlq_ids=tuple(dlq_ids))
 
         acked_ids: list[str] = []
-        dlq_ids: list[str] = []
         retried = 0
 
         try:
             self.sink.apply_batch(ops)
-            stream_ids = [op.stream_id for op in ops]
-            self.redis.xack(self.stream_name, self.group_name, *stream_ids)
-            if stream_ids:
-                self.redis.hdel(self._attempts_hash, *stream_ids)
-            acked_ids.extend(stream_ids)
         except Exception:
-            # Isolate failing / poison operations individually so healthy operations still commit.
+            # Preserve stream order while a failed operation is pending.
             for op in ops:
                 try:
                     self.sink.apply_batch([op])
-                    self.redis.xack(self.stream_name, self.group_name, op.stream_id)
-                    self.redis.hdel(self._attempts_hash, op.stream_id)
-                    acked_ids.append(op.stream_id)
                 except Exception as item_exc:
                     moved = self._handle_failed_op(op, raw_by_id[op.stream_id], item_exc)
                     if moved:
                         dlq_ids.append(op.stream_id)
                     else:
                         retried += 1
+                        break
+                else:
+                    acked_ids.extend(self._ack_committed([op]))
+        else:
+            acked_ids.extend(self._ack_committed(ops))
 
         return DrainResult(
             acked=len(acked_ids),
@@ -400,10 +429,12 @@ class PlatformSyncWorker:
         duckdb_manager: ReadOnlyDuckDBManager | None = None,
         watermark_iso: str | None = None,
     ) -> SnapshotRebuildResult:
-        """Pull durable tables from warehouse -> write RO DuckDB snapshot -> swap -> prune Redis overlays."""
+        """Publish a snapshot and prune only captured, committed overlay revisions."""
         resolved_watermark = watermark_iso or utc_now_iso()
+        generation = self.outbox.begin_snapshot()
         tables_data: dict[str, list[dict[str, Any]]] = {}
         table_counts: dict[str, int] = {}
+        candidates = {table: self.outbox.committed_overlays(table) for table in tables}
 
         for table in tables:
             validate_identifier(table, kind="table")
@@ -411,19 +442,20 @@ class PlatformSyncWorker:
             tables_data[table] = rows
             table_counts[table] = len(rows)
 
-        built_path = build_snapshot_db(snapshot_path, tables_data, resolved_watermark)
+        built_path = build_snapshot_db(snapshot_path, tables_data, resolved_watermark, generation=generation)
         if duckdb_manager is not None:
             duckdb_manager.swap_snapshot(built_path, watermark_iso=resolved_watermark)
 
         pruned_counts: dict[str, int] = {}
         for table in tables:
-            pruned_counts[table] = self.outbox.prune_overlay(table, resolved_watermark)
+            pruned_counts[table] = self.outbox.prune_overlay(table, generation, candidates[table])
 
         return SnapshotRebuildResult(
             snapshot_path=str(built_path),
             watermark_iso=resolved_watermark,
             table_counts=table_counts,
             pruned_counts=pruned_counts,
+            generation=generation,
         )
 
 

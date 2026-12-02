@@ -42,6 +42,7 @@ ingress:
   enabled: true
   className: nginx
   host: app.platform.internal
+  controllerNamespace: ingress-nginx
   tls:
     enabled: true
     secretName: platform-tls
@@ -54,6 +55,13 @@ ingress:
   annotations: {}
 
 replicas: 2
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
 
 hpa:
   enabled: true
@@ -80,6 +88,9 @@ networkPolicy:
     - 6379
 
 redis:
+  urlSecret:
+    name: redis-auth
+    key: url
   tls:
     enabled: true
   auth:

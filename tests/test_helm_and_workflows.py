@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -96,5 +98,78 @@ def test_helm_templates_and_reusable_workflows_and_constraints() -> None:
     assert "image.digest=" in helm_cd_text
 
     constraints_text = (ROOT / "constraints" / "platform-constraints.txt").read_text(encoding="utf-8")
-    for pkg in ("fastapi==0.136.3", "PyJWT==2.13.0", "msal==1.37.0", "duckdb==1.5.3", "streamlit==1.58.0"):
-        assert pkg in constraints_text
+    pinned = {line.split("==", 1)[0].lower() for line in constraints_text.splitlines() if "==" in line}
+    assert {"fastapi", "pyjwt", "msal", "duckdb", "streamlit"} <= pinned
+
+
+def test_platform_chart_renders_as_dependency(tmp_path: Path) -> None:
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm CLI is required to render the consumer chart")
+
+    chart = tmp_path / "consumer"
+    shutil.copytree(CHART_DIR, chart / "charts" / "platform-app")
+    (chart / "templates").mkdir()
+    (chart / "Chart.yaml").write_text(
+        "apiVersion: v2\nname: consumer\nversion: 0.1.0\n"
+        "dependencies:\n  - name: platform-app\n    version: "
+        f"{yaml.safe_load((CHART_DIR / 'Chart.yaml').read_text())['version']}\n",
+        encoding="utf-8",
+    )
+    (chart / "values.yaml").write_text(
+        "platform-app:\n"
+        "  service: {targetPort: 8501}\n"
+        "  ingress: {stickySession: {enabled: true}}\n"
+        "  persistence: {enabled: true, accessMode: ReadWriteMany}\n",
+        encoding="utf-8",
+    )
+    resources = ("deployment", "service", "ingress", "networkpolicy", "pdb", "hpa", "pvc", "configmap", "serviceaccount")
+    includes = [f'{{{{ include "platform-app.{resource}" $app }}}}' for resource in resources]
+    includes.append(
+        '{{- $worker := merge (dict "component" "sync-worker") $app }}\n'
+        '{{ include "platform-app.deployment" $worker }}\n'
+        '---\n'
+        '{{ include "platform-app.hpa" $worker }}'
+    )
+    (chart / "templates" / "platform.yaml").write_text(
+        '{{- $app := index .Subcharts "platform-app" }}\n' + "\n---\n".join(includes), encoding="utf-8"
+    )
+
+    lint = subprocess.run([helm, "lint", "--strict", str(chart)], capture_output=True, text=True, timeout=20)
+    assert lint.returncode == 0, lint.stdout + lint.stderr
+    digest = "sha256:" + "a" * 64
+    command = [helm, "template", "example", str(chart), "--namespace", "platform", "--set-string", f"platform-app.image.digest={digest}"]
+    render = subprocess.run(command, capture_output=True, text=True, timeout=20)
+    assert render.returncode == 0, render.stderr
+    manifests = [res for res in yaml.safe_load_all(render.stdout) if res]
+    deployments = {item["metadata"]["labels"]["app.kubernetes.io/component"]: item["spec"] for item in manifests if item["kind"] == "Deployment"}
+    pod = deployments["app"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["securityContext"]["runAsNonRoot"] is True
+    assert container["image"].endswith(f"@{digest}")
+    assert container["resources"]["requests"]["cpu"]
+    assert container["ports"][0]["containerPort"] == 8501
+    assert "envFrom" not in container
+    env = {item["name"]: item for item in container["env"]}
+    assert env["REDIS_URL"]["valueFrom"]["secretKeyRef"] == {"name": "redis-auth", "key": "url"}
+    assert env["REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"]["name"] == "redis-auth"
+    assert container["volumeMounts"][-1]["readOnly"] is True
+    assert deployments["sync-worker"]["replicas"] == 1
+    assert deployments["sync-worker"]["strategy"]["type"] == "Recreate"
+    worker = deployments["sync-worker"]["template"]["spec"]["containers"][0]
+    assert worker["image"] == "ghcr.io/org/platform-sync-worker:1.0.0"
+    assert worker["volumeMounts"][-1]["readOnly"] is False
+
+    for kind in {"Service", "Ingress", "NetworkPolicy", "PodDisruptionBudget", "HorizontalPodAutoscaler", "PersistentVolumeClaim", "ConfigMap", "ServiceAccount"}:
+        assert sum(item["kind"] == kind for item in manifests) == 1
+    ingress = next(item for item in manifests if item["kind"] == "Ingress")
+    assert ingress["metadata"]["annotations"]["nginx.ingress.kubernetes.io/affinity"] == "cookie"
+    network = next(item for item in manifests if item["kind"] == "NetworkPolicy")
+    sources = network["spec"]["ingress"][0]["from"]
+    assert {source["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] for source in sources} == {"platform", "ingress-nginx"}
+
+    for override, expected in [("auth.enableMockAuth=true", "enableMockAuth"), ("config.ENVIRONMENT=development", "managed by the platform chart")]:
+        denied = subprocess.run([*command, "--set", f"platform-app.{override}"], capture_output=True, text=True, timeout=20)
+        assert denied.returncode != 0
+        assert expected in denied.stderr

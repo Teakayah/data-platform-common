@@ -11,6 +11,7 @@ import streamlit.components.v1 as components
 from platform_ui.i18n import t
 from platform_ui.theme import (
     DEFAULT_BRAND_PROFILE,
+    ThemePreferences,
     get_theme_mode,
     normalize_brand_profile,
     set_theme_mode,
@@ -105,6 +106,7 @@ def render_header(
     on_locale_change: Callable[[str], None] | None = None,
     theme_mode: str | None = None,
     on_theme_change: Callable[[str], None] | None = None,
+    theme_preferences: ThemePreferences | None = None,
     user_email: str = "",
     user_role: str = "",
     on_sign_out: Callable[[], None] | None = None,
@@ -113,7 +115,7 @@ def render_header(
     """Render shared editorial header with logo, nav tabs, EN/FR, theme toggle, user badge, and sign-out."""
     profile = normalize_brand_profile(brand_profile or DEFAULT_BRAND_PROFILE)
     resolved_title = app_title or str(profile.get("company_name") or t("common.app_title", locale=locale))
-    resolved_theme = theme_mode or get_theme_mode()
+    resolved_theme = theme_mode or get_theme_mode(profile["default_theme_mode"], preferences=theme_preferences)
     logo_html = build_brand_logo_html(profile, locale=locale)
 
     cols = st.columns([3, 4, 2, 2, 2])
@@ -169,7 +171,7 @@ def render_header(
                     key=f"platform_theme_{mode}",
                     type="primary" if resolved_theme == mode else "secondary",
                 ):
-                    selected_theme = set_theme_mode(mode)
+                    selected_theme = set_theme_mode(mode, preferences=theme_preferences)
                     if on_theme_change is not None:
                         on_theme_change(mode)
 

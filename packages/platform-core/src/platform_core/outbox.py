@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
@@ -13,7 +14,11 @@ _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 DEFAULT_STREAM_NAME = "stream:pending_sync"
 DEFAULT_OVERLAY_PREFIX = "overlay"
 DEFAULT_EPOCH_KEY = "cache_epoch"
-_INTERNAL_FIELDS = frozenset({"_deleted", "_updated_at", "_pk_field", "_pk_value"})
+_INTERNAL_FIELDS = frozenset({"_deleted", "_updated_at", "_pk_field", "_pk_value", "_revision"})
+
+
+class SnapshotOutOfDate(RuntimeError):
+    """The current snapshot must be reloaded before reading this overlay."""
 
 
 def utc_now_iso() -> str:
@@ -46,6 +51,15 @@ class WriteBehindStore:
     def overlay_key(self, table: str) -> str:
         return f"{self.overlay_prefix}:{_validate_ident(table)}"
 
+    def committed_key(self, table: str) -> str:
+        return f"{self.overlay_key(table)}:committed"
+
+    def _snapshot_floor(self, table: str) -> str:
+        return f"{self.overlay_key(table)}:snapshot_floor"
+
+    def begin_snapshot(self) -> int:
+        return self.redis.incr(f"{self.overlay_prefix}:snapshot_sequence")
+
     def write_upsert(
         self,
         table: str,
@@ -64,6 +78,7 @@ class WriteBehindStore:
 
         pk_value = str(row[pk_field])
         ts = updated_at or utc_now_iso()
+        revision = uuid.uuid4().hex
         clean_row = {k: v for k, v in row.items() if k not in _INTERNAL_FIELDS}
         overlay_entry = {
             **clean_row,
@@ -71,6 +86,7 @@ class WriteBehindStore:
             "_updated_at": ts,
             "_pk_field": pk_field,
             "_pk_value": pk_value,
+            "_revision": revision,
         }
         stream_fields = {
             "op": "upsert",
@@ -82,10 +98,12 @@ class WriteBehindStore:
             "actor": actor,
             "correlation_id": correlation_id,
             "attempts": "0",
+            "revision": revision,
         }
 
         with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(self.overlay_key(table), pk_value, json.dumps(overlay_entry))
+            pipe.hdel(self.committed_key(table), pk_value)
             pipe.xadd(self.stream_name, stream_fields)
             pipe.incr(self.epoch_key)
             results = pipe.execute()
@@ -96,8 +114,8 @@ class WriteBehindStore:
             "pk_field": pk_field,
             "pk_value": pk_value,
             "updated_at": ts,
-            "stream_id": results[1],
-            "cache_epoch": int(results[2]),
+            "stream_id": results[2],
+            "cache_epoch": int(results[3]),
         }
 
     def write_delete(
@@ -114,16 +132,18 @@ class WriteBehindStore:
         _validate_ident(table)
         _validate_ident(pk_field)
         pk_str = str(pk_value)
-        if not pk_str:
+        if pk_value is None or not pk_str:
             raise ValueError("pk_value must not be empty.")
 
         ts = updated_at or utc_now_iso()
+        revision = uuid.uuid4().hex
         tombstone = {
             pk_field: pk_value,
             "_deleted": True,
             "_updated_at": ts,
             "_pk_field": pk_field,
             "_pk_value": pk_str,
+            "_revision": revision,
         }
         stream_fields = {
             "op": "delete",
@@ -135,10 +155,12 @@ class WriteBehindStore:
             "actor": actor,
             "correlation_id": correlation_id,
             "attempts": "0",
+            "revision": revision,
         }
 
         with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(self.overlay_key(table), pk_str, json.dumps(tombstone))
+            pipe.hdel(self.committed_key(table), pk_str)
             pipe.xadd(self.stream_name, stream_fields)
             pipe.incr(self.epoch_key)
             results = pipe.execute()
@@ -149,8 +171,8 @@ class WriteBehindStore:
             "pk_field": pk_field,
             "pk_value": pk_str,
             "updated_at": ts,
-            "stream_id": results[1],
-            "cache_epoch": int(results[2]),
+            "stream_id": results[2],
+            "cache_epoch": int(results[3]),
         }
 
     def read_merged(
@@ -158,11 +180,25 @@ class WriteBehindStore:
         table: str,
         base_rows: Sequence[Mapping[str, Any]],
         pk_field: str,
+        *,
+        snapshot_generation: int = 0,
+        pk_value: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Merge RO DuckDB baseline rows with Redis overlay (overlay wins; tombstones hide deletes)."""
+        """Merge snapshot rows with the latest overlay, optionally scoped to one primary key."""
         _validate_ident(table)
         _validate_ident(pk_field)
-        raw_overlay = self.redis.hgetall(self.overlay_key(table))
+        with self.redis.pipeline(transaction=True) as pipe:
+            pipe.get(self._snapshot_floor(table))
+            if pk_value is None:
+                pipe.hgetall(self.overlay_key(table))
+            else:
+                pipe.hget(self.overlay_key(table), pk_value)
+            floor, raw_overlay = pipe.execute()
+        if snapshot_generation < int(floor or 0):
+            raise SnapshotOutOfDate(f"Reload the snapshot before reading '{table}'.")
+        if pk_value is not None:
+            base_rows = [row for row in base_rows if str(row.get(pk_field)) == pk_value]
+            raw_overlay = {pk_value: raw_overlay} if raw_overlay is not None else {}
         overlay_by_pk: dict[str, dict[str, Any]] = {
             pk: json.loads(val) for pk, val in raw_overlay.items()
         }
@@ -193,20 +229,27 @@ class WriteBehindStore:
 
         return merged
 
-    def prune_overlay(self, table: str, watermark_iso: str) -> int:
-        """Delete overlay entries already absorbed into a snapshot with ``_updated_at <= watermark_iso``."""
-        _validate_ident(table)
-        key = self.overlay_key(table)
-        raw_overlay = self.redis.hgetall(key)
-        to_remove: list[str] = []
-        for pk_val, raw_json in raw_overlay.items():
-            entry = json.loads(raw_json)
-            updated_at = str(entry.get("_updated_at") or "")
-            if updated_at and updated_at <= watermark_iso:
-                to_remove.append(pk_val)
-        if not to_remove:
-            return 0
-        return int(self.redis.hdel(key, *to_remove))
+    def committed_overlays(self, table: str) -> dict[str, str]:
+        """Capture the exact overlay revisions already committed to the warehouse."""
+        with self.redis.pipeline(transaction=True) as pipe:
+            pipe.hgetall(self.overlay_key(table))
+            pipe.hgetall(self.committed_key(table))
+            overlays, committed = pipe.execute()
+        return {
+            pk: overlays[pk] for pk, revision in committed.items()
+            if pk in overlays and revision == json.loads(overlays[pk]).get("_revision")
+        }
+
+    def prune_overlay(self, table: str, generation: int, candidates: dict[str, str]) -> int:
+        """Prune the captured revisions when the matching snapshot is published."""
+        entries = list(candidates.items())
+        return sum(
+            self.redis.prune_snapshot(
+                self.overlay_key(table), self.committed_key(table), self._snapshot_floor(table),
+                generation, dict(entries[start:start + 500]),
+            )
+            for start in range(0, len(entries), 500)
+        )
 
     def get_cache_epoch(self) -> int:
         raw = self.redis.get(self.epoch_key)
@@ -217,6 +260,7 @@ __all__ = [
     "DEFAULT_EPOCH_KEY",
     "DEFAULT_OVERLAY_PREFIX",
     "DEFAULT_STREAM_NAME",
+    "SnapshotOutOfDate",
     "WriteBehindStore",
     "utc_now_iso",
 ]

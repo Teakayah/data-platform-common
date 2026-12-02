@@ -55,8 +55,16 @@
     },
     "redis": {
       "type": "object",
-      "required": ["tls", "auth", "persistence"],
+      "required": ["tls", "auth", "persistence", "urlSecret"],
       "properties": {
+        "urlSecret": {
+          "type": "object",
+          "required": ["name", "key"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "key": { "type": "string", "minLength": 1 }
+          }
+        },
         "tls": {
           "type": "object",
           "required": ["enabled"],
@@ -66,7 +74,7 @@
         },
         "auth": {
           "type": "object",
-          "required": ["enabled"],
+          "required": ["enabled", "existingSecret", "existingSecretKey"],
           "properties": {
             "enabled": { "const": true },
             "existingSecret": { "type": "string", "minLength": 1 },
@@ -116,7 +124,7 @@
     {
       "if": {
         "properties": {
-          "environment": { "const": "production" }
+          "environment": { "enum": ["staging", "production"] }
         },
         "required": ["environment"]
       },

@@ -8,12 +8,12 @@
 flowchart LR
   UI["Streamlit / React UI\n(platform-ui)"] -->|Bearer / OIDC| API["FastAPI Services\n(platform-core)"]
   API -->|Atomic Pipeline\nOverlay + XADD + INCR| REDIS["Redis (TLS + Auth + AOF)\nSession + Overlay + Stream"]
-  API -->|SELECT read_only=True| DUCK["RO DuckDB Snapshot\n(Watermark-tracked)"]
+  API -->|SELECT read_only=True| DUCK["RO DuckDB Snapshot\n(Generation-tracked)"]
   REDIS -->|XREADGROUP\nstream:pending_sync| WORKER["PlatformSyncWorker\n(replicas: 1)"]
   WORKER -->|MERGE INTO / DELETE| WH["Databricks SQL Warehouse"]
   WORKER -->|Poison Rows| DLQ["stream:pending_sync:dlq"]
   WORKER -->|rebuild_ro_snapshot| DUCK
-  WORKER -->|prune_overlay <= watermark| REDIS
+  WORKER -->|Prune committed revisions| REDIS
 ```
 
 ## Key Components
@@ -25,8 +25,8 @@ flowchart LR
 
 2. **Multi-Replica Write-Behind & RO DuckDB (`platform_core.db`, `outbox`, `sync_worker`)**:
    - Services never hold read-write DuckDB locks. Writes update Redis overlay + `stream:pending_sync` + `cache_epoch` in a single atomic pipeline.
-   - Reads merge RO DuckDB snapshot rows with Redis overlays (overlay wins; `_deleted: true` tombstones hide deleted rows).
-   - `PlatformSyncWorker` drains `stream:pending_sync` via `XREADGROUP`, commits idempotent `MERGE INTO` / `DELETE` via `WarehouseSink`, `XACK`s only post-commit, routes poison messages to `stream:pending_sync:dlq`, and rebuilds atomic RO DuckDB snapshots while pruning absorbed overlays (`_updated_at <= watermark_iso`).
+   - Reads merge RO DuckDB snapshot rows with Redis overlays. The overlay takes precedence and tombstones hide deleted rows. Once any overlay is pruned, reads from older snapshots require reloading.
+   - `PlatformSyncWorker` drains `stream:pending_sync` via `XREADGROUP`, applies idempotent `MERGE INTO` / `DELETE` through `WarehouseSink`, and records each committed revision with `XACK`. It routes invalid or unrecoverable events to `stream:pending_sync:dlq` and prunes only committed revisions present when the snapshot rebuild began.
 
 3. **Editorial UI Kit (`platform_ui`)**:
-   - WCAG 2.1 AA validated Editorial Light & Dark tokens, magic-byte PNG/JPEG/WEBP logo validation, cached Portal `/api/v1/brand/active` consumer, air-gapped font mode, bilingual `en`/`fr` parity, and guarded single-observer Streamlit header chrome.
+   - Editorial light and dark tokens with contrast tests, magic-byte PNG/JPEG/WEBP logo validation, cached Portal `/api/v1/brand/active` consumer, air-gapped font mode, bilingual `en`/`fr` parity, and guarded single-observer Streamlit header chrome. The theme preference store uses the outbox and snapshot for persistence across replicas and sessions.

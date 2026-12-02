@@ -137,8 +137,18 @@ def test_get_redis_client_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert isinstance(dev_client, InMemoryRedisClient)
 
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("REDIS_PASSWORD", raising=False)
     with pytest.raises(ConfigError, match="REDIS_URL"):
         get_redis_client()
+    with pytest.raises(ConfigError, match="REDIS_URL"):
+        get_redis_client(allow_in_memory_fallback=True)
+    for url in ("redis://:secret@redis.internal", "rediss://redis.internal", "rediss://:secret@redis.internal?ssl_check_hostname=false"):
+        with pytest.raises(ConfigError, match="TLS"):
+            get_redis_client(url)
 
     live = get_redis_client("rediss://:secret@redis.internal:6380/0")
     assert isinstance(live, LiveRedisClient)
+    assert live.raw_client.connection_pool.connection_kwargs["ssl_check_hostname"]
+    monkeypatch.setenv("REDIS_PASSWORD", "separate-secret")
+    live = get_redis_client("rediss://redis.internal:6380/0")
+    assert live.raw_client.connection_pool.connection_kwargs["password"] == "separate-secret"
