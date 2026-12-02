@@ -15,10 +15,10 @@ import httpx
 import jwt
 import msal
 import pytest
-from requests import Response
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.testclient import TestClient
+from redis.exceptions import RedisError
 
 from platform_core.auth import (
     MOCK_PERSONAS,
@@ -32,8 +32,9 @@ from platform_core.auth import (
     resolve_mock_persona,
     sanitize_return_to,
 )
+from platform_core.browser_auth import BrowserAuth, configure_browser_auth
+from platform_core.config import ConfigError
 from platform_core.redis_client import InMemoryRedisClient
-from platform_core.browser_auth import BrowserAuth
 
 
 class _FakeMSALApp:
@@ -248,10 +249,7 @@ def test_msal_sends_pkce_verifier_and_accepts_the_on_wire_nonce():
     query = {}
 
     def reply(body):
-        response = Response()
-        response.status_code = 200
-        response._content = json.dumps(body).encode()
-        return response
+        return httpx.Response(200, json=body)
 
     class TestEntra:
         def get(self, url, **kwargs):
@@ -520,3 +518,259 @@ def test_rbac_roles_and_all_15_mock_personas(monkeypatch: pytest.MonkeyPatch) ->
     assert client.get("/ops", headers={"Authorization": "Bearer mock-service-operator"}).status_code == 200
     # admin is superset
     assert client.get("/ops", headers={"Authorization": "Bearer mock-admin"}).status_code == 200
+
+
+def test_browser_auth_sign_out_with_and_without_csrf() -> None:
+    redis_client = InMemoryRedisClient()
+
+    def build_client(csrf_cookie: str) -> tuple[BrowserAuth, TestClient]:
+        manager = RedisMSALSessionManager(
+            redis_client=redis_client,
+            client_id=f"cid-{csrf_cookie or 'nocsrf'}",
+            client_secret="fixture-secret",
+            tenant_id="tenant-1",
+            msal_app_factory=_FakeMSALApp,
+        )
+        auth = BrowserAuth(
+            manager,
+            app_name=f"app-{csrf_cookie or 'nocsrf'}",
+            redirect_uri="https://portal.test/callback",
+            scopes=("User.Read",),
+            csrf_cookie=csrf_cookie,
+        )
+        app = FastAPI()
+        app.get("/login")(auth.login)
+        app.get("/callback")(auth.callback)
+
+        @app.post("/logout")
+        def logout(request: Request, response: Response) -> dict[str, str]:
+            return {"logout_url": auth.sign_out(request, response)}
+
+        return auth, TestClient(app, base_url="https://portal.test", follow_redirects=False)
+
+    # 1) With csrf_cookie configured: X-CSRF-Token is required on sign_out
+    auth_csrf, client_csrf = build_client("fixture-csrf")
+    login_resp = client_csrf.get("/login", params={"return_to": "/home"})
+    state = parse_qs(urlsplit(login_resp.headers["location"]).query)["state"][0]
+    cb_resp = client_csrf.get("/callback", params={"code": "alice", "state": state})
+    assert cb_resp.status_code == 303
+    sid = client_csrf.cookies.get(auth_csrf.session_cookie)
+    csrf_val = client_csrf.cookies.get("fixture-csrf")
+    assert sid and csrf_val
+
+    assert client_csrf.post("/logout").status_code == 403
+    assert client_csrf.post("/logout", headers={"X-CSRF-Token": "wrong"}).status_code == 403
+    assert auth_csrf.manager.get_session(sid) is not None
+
+    ok_logout = client_csrf.post("/logout", headers={"X-CSRF-Token": csrf_val})
+    assert ok_logout.status_code == 200
+    assert ok_logout.json()["logout_url"].startswith(
+        "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/logout?"
+    )
+    assert auth_csrf.manager.get_session(sid) is None
+    # Calling logout without an active session still clears cookies and returns logout URL
+    assert client_csrf.post("/logout").status_code == 200
+
+    # 2) With csrf_cookie="" (empty): sign_out must NOT fail with 403
+    auth_no_csrf, client_no_csrf = build_client("")
+    login_2 = client_no_csrf.get("/login", params={"return_to": "/tables"})
+    state_2 = parse_qs(urlsplit(login_2.headers["location"]).query)["state"][0]
+    cb_2 = client_no_csrf.get("/callback", params={"code": "bob", "state": state_2})
+    assert cb_2.status_code == 303
+    assert client_no_csrf.cookies.get("fixture-csrf") is None
+    sid_2 = client_no_csrf.cookies.get(auth_no_csrf.session_cookie)
+    assert sid_2
+
+    logout_2 = client_no_csrf.post("/logout")
+    assert logout_2.status_code == 200
+    assert logout_2.json()["logout_url"].startswith(
+        "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/logout?"
+    )
+    assert auth_no_csrf.manager.get_session(sid_2) is None
+
+
+def test_browser_auth_login_callback_errors_and_old_session_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    redis_client = InMemoryRedisClient()
+    manager = RedisMSALSessionManager(
+        redis_client=redis_client,
+        client_id="cid",
+        client_secret="sec",
+        tenant_id="tenant-1",
+        msal_app_factory=_FakeMSALApp,
+    )
+    auth = BrowserAuth(
+        manager,
+        app_name="portal",
+        redirect_uri="https://portal.test/callback",
+        scopes=("User.Read",),
+        csrf_cookie="portal-csrf",
+    )
+    app = FastAPI()
+    app.get("/login")(auth.login)
+    app.get("/callback")(auth.callback)
+    client = TestClient(app, base_url="https://portal.test", follow_redirects=False)
+
+    # First login & callback establishes an existing session
+    login_1 = client.get("/login")
+    state_1 = parse_qs(urlsplit(login_1.headers["location"]).query)["state"][0]
+    assert client.get("/callback", params={"code": "alice", "state": state_1}).status_code == 303
+    old_sid = client.cookies.get(auth.session_cookie)
+    assert old_sid and manager.get_session(old_sid) is not None
+
+    # Second login & callback replaces and deletes old_sid
+    login_2 = client.get("/login")
+    state_2 = parse_qs(urlsplit(login_2.headers["location"]).query)["state"][0]
+    assert client.get("/callback", params={"code": "bob", "state": state_2}).status_code == 303
+    new_sid = client.cookies.get(auth.session_cookie)
+    assert new_sid and new_sid != old_sid
+    assert manager.get_session(old_sid) is None
+
+    # Invalid callback state -> 401
+    assert client.get("/callback", params={"code": "bob", "state": "bad-state"}).status_code == 401
+
+    # Login failures -> 503
+    for exc in (
+        AuthError("boom"),
+        RedisError("redis down"),
+        httpx.ConnectError("network down"),
+    ):
+        monkeypatch.setattr(manager, "build_auth_url", lambda **_kw: (_ for _ in ()).throw(exc))
+        assert client.get("/login").status_code == 503
+
+    # Callback transient failures -> 503
+    for exc in (
+        IdentityProviderUnavailable("idp 503"),
+        RedisError("redis down"),
+        httpx.ConnectError("network down"),
+    ):
+        monkeypatch.setattr(manager, "complete_auth_code_flow", lambda **_kw: (_ for _ in ()).throw(exc))
+        assert client.get("/callback", params={"code": "x", "state": "y"}).status_code == 503
+
+    # Default httpx client path in RedisMSALSessionManager maps MsalServiceError -> IdentityProviderUnavailable
+    def fail_503(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": "temporarily_unavailable"})
+
+    with httpx.Client(transport=httpx.MockTransport(fail_503)) as sync_http:
+        live_mgr = RedisMSALSessionManager(
+            redis_client=redis_client,
+            client_id="cid",
+            client_secret="sec",
+            tenant_id="11111111-1111-1111-1111-111111111111",
+            http_client=sync_http,
+        )
+        with pytest.raises(IdentityProviderUnavailable):
+            live_mgr.build_auth_url(
+                browser_binding="b1",
+                redirect_uri="https://portal.test/callback",
+                scopes=("User.Read",),
+            )
+
+
+def test_browser_auth_groups_overage_and_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    redis_client = InMemoryRedisClient()
+    manager = RedisMSALSessionManager(
+        redis_client=redis_client,
+        client_id="cid",
+        client_secret="sec",
+        tenant_id="tenant-1",
+        msal_app_factory=_FakeMSALApp,
+    )
+    auth = BrowserAuth(
+        manager,
+        app_name="portal",
+        redirect_uri="https://portal.test/callback",
+        scopes=("User.Read",),
+    )
+
+    async def _run() -> None:
+        # Non-overage returns embedded groups directly
+        direct = await auth.groups({"groups_overage": False, "groups": ["g-inline"]})
+        assert direct == ["g-inline"]
+
+        # Create real session with overage
+        sid = manager.create_session(user_info={"oid": "oid-1", "home_account_id": "oid-1.tenant-1"})
+        session = {"session_id": sid, "oid": "oid-1", "groups_overage": True, "groups": []}
+
+        # Missing silent token -> 403
+        monkeypatch.setattr(manager, "acquire_token_silent", lambda *_a, **_kw: None)
+        with pytest.raises(Exception) as exc_403:
+            await auth.groups(session)
+        assert getattr(exc_403.value, "status_code", None) == 403
+
+        # Graph error -> 503 and does not cache
+        monkeypatch.setattr(
+            manager, "acquire_token_silent", lambda *_a, **_kw: {"access_token": "tok-1"}
+        )
+
+        async def fail_graph(self, _tok: str, _oid: str) -> list[str]:
+            raise AuthError("graph failed")
+
+        monkeypatch.setattr(EntraJWTValidator, "resolve_group_overage", fail_graph)
+        with pytest.raises(Exception) as exc_503:
+            await auth.groups(session)
+        assert getattr(exc_503.value, "status_code", None) == 503
+
+        # Success caches in Redis; subsequent call hits cache without calling Graph
+        calls = {"graph": 0}
+
+        async def ok_graph(self, tok: str, oid: str) -> list[str]:
+            assert tok == "tok-1" and oid == "oid-1"
+            calls["graph"] += 1
+            return ["grp-a", "grp-b"]
+
+        monkeypatch.setattr(EntraJWTValidator, "resolve_group_overage", ok_graph)
+        assert await auth.groups(session) == ["grp-a", "grp-b"]
+        assert await auth.groups(session) == ["grp-a", "grp-b"]
+        assert calls["graph"] == 1
+
+    asyncio.run(_run())
+
+
+def test_configure_browser_auth_guards_and_env_cache_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    configure_browser_auth.cache_clear()
+    try:
+        monkeypatch.setenv("ENVIRONMENT", "development")
+        monkeypatch.setenv("PLATFORM_AUTH_REDIS_URL", "redis://localhost:6379/0")
+        monkeypatch.delenv("PLATFORM_AUTH_REDIS_PASSWORD", raising=False)
+        monkeypatch.delenv("REDIS_PASSWORD", raising=False)
+
+        with pytest.raises(ConfigError, match="incomplete"):
+            configure_browser_auth("portal", "t1", "c1", "", "https://portal.test/cb")
+
+        with pytest.raises(ConfigError, match="valid Entra redirect"):
+            configure_browser_auth("portal", "t1", "c1", "s1", "https://portal.test/cb?foo=1")
+
+        with pytest.raises(ConfigError, match="HTTPS Entra redirect"):
+            configure_browser_auth("portal", "t1", "c1", "s1", "http://portal.example.com/cb")
+
+        # Dev localhost HTTP works and caches singleton for identical env
+        auth_dev_1 = configure_browser_auth("portal", "t1", "c1", "s1", "http://localhost:8501/cb")
+        auth_dev_2 = configure_browser_auth("portal", "t1", "c1", "s1", "http://localhost:8501/cb")
+        assert auth_dev_1 is auth_dev_2
+        assert auth_dev_1.secure is False
+
+        # Changing Redis URL env invalidates cache key instead of returning stale singleton
+        monkeypatch.setenv("PLATFORM_AUTH_REDIS_URL", "redis://localhost:6380/1")
+        auth_dev_3 = configure_browser_auth("portal", "t1", "c1", "s1", "http://localhost:8501/cb")
+        assert auth_dev_3 is not auth_dev_1
+
+        # Staging/prod requires HTTPS redirect + authenticated rediss://
+        monkeypatch.setenv("ENVIRONMENT", "staging")
+        with pytest.raises(ConfigError, match="HTTPS Entra redirect"):
+            configure_browser_auth("portal", "t1", "c1", "s1", "http://localhost:8501/cb")
+
+        with pytest.raises(ConfigError, match="authenticated Redis over TLS"):
+            configure_browser_auth("portal", "t1", "c1", "s1", "https://portal.test/cb")
+
+        monkeypatch.setenv("PLATFORM_AUTH_REDIS_URL", "rediss://redis.internal:6380/0")
+        monkeypatch.setenv("PLATFORM_AUTH_REDIS_PASSWORD", "redis-secret")
+        auth_staging = configure_browser_auth("portal", "t1", "c1", "s1", "https://portal.test/cb")
+        assert auth_staging is not auth_dev_3
+        assert auth_staging.secure is True
+
+        # Switching ENVIRONMENT to production with same args must not return staging singleton
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        auth_prod = configure_browser_auth("portal", "t1", "c1", "s1", "https://portal.test/cb")
+        assert auth_prod is not auth_staging
+    finally:
+        configure_browser_auth.cache_clear()

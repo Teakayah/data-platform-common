@@ -21,7 +21,7 @@ from jwt import InvalidKeyError, InvalidTokenError
 from jwt.algorithms import RSAAlgorithm
 
 from platform_core.config import get_environment, is_mock_auth_enabled
-from platform_core.http_client import create_async_client
+from platform_core.http_client import create_async_client, create_sync_client
 from platform_core.redis_client import RedisClient
 
 logger = logging.getLogger("platform_core.auth")
@@ -359,6 +359,7 @@ class RedisMSALSessionManager:
         state_ttl_seconds: int = 600,
         key_prefix: str = "platform",
         msal_app_factory: Callable[..., Any] | None = None,
+        http_client: httpx.Client | None = None,
     ) -> None:
         self.redis = redis_client
         self.client_id = client_id
@@ -369,6 +370,7 @@ class RedisMSALSessionManager:
         self.state_ttl_seconds = state_ttl_seconds
         self.key_prefix = f"{key_prefix}:{get_environment()}:{tenant_id}:{client_id}"
         self._msal_app_factory = msal_app_factory
+        self._http_client = http_client
 
     def _session_key(self, session_id: str) -> str:
         return f"{self.key_prefix}:session:{session_id}"
@@ -388,12 +390,18 @@ class RedisMSALSessionManager:
                 client_credential=self.client_secret,
                 token_cache=token_cache,
             )
-        return msal.ConfidentialClientApplication(
-            client_id=self.client_id,
-            authority=self.authority,
-            client_credential=self.client_secret,
-            token_cache=token_cache,
-        )
+        if self._http_client is None:
+            self._http_client = create_sync_client()
+        try:
+            return msal.ConfidentialClientApplication(
+                client_id=self.client_id,
+                authority=self.authority,
+                client_credential=self.client_secret,
+                token_cache=token_cache,
+                http_client=self._http_client,
+            )
+        except msal.exceptions.MsalServiceError as exc:
+            raise IdentityProviderUnavailable("Entra sign-in is temporarily unavailable.") from exc
 
     @staticmethod
     def _deserialize_cache(serialized: str | None) -> msal.SerializableTokenCache:

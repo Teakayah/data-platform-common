@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
-from platform_core.redis_client import RedisClient
+from platform_core.redis_client import RedisClient, RedisPipelineProtocol
 
 _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 DEFAULT_STREAM_NAME = "stream:pending_sync"
@@ -19,6 +19,10 @@ _INTERNAL_FIELDS = frozenset({"_deleted", "_updated_at", "_pk_field", "_pk_value
 
 class SnapshotOutOfDate(RuntimeError):
     """The current snapshot must be reloaded before reading this overlay."""
+
+
+class WriteGuardExpired(RuntimeError):
+    """The Redis lease changed before the guarded write could commit."""
 
 
 def utc_now_iso() -> str:
@@ -69,6 +73,8 @@ class WriteBehindStore:
         updated_at: str | None = None,
         actor: str = "",
         correlation_id: str = "",
+        guard: tuple[str, str] | None = None,
+        enqueue: str | None = None,
     ) -> dict[str, Any]:
         """Atomically write overlay entry, append ``stream:pending_sync``, and bump ``cache_epoch``."""
         _validate_ident(table)
@@ -101,12 +107,23 @@ class WriteBehindStore:
             "revision": revision,
         }
 
-        with self.redis.pipeline(transaction=True) as pipe:
+        def queue(pipe: RedisPipelineProtocol) -> None:
             pipe.hset(self.overlay_key(table), pk_value, json.dumps(overlay_entry))
             pipe.hdel(self.committed_key(table), pk_value)
             pipe.xadd(self.stream_name, stream_fields)
             pipe.incr(self.epoch_key)
-            results = pipe.execute()
+            if enqueue is not None:
+                pipe.rpush(enqueue, pk_value)
+
+        if guard is None:
+            with self.redis.pipeline(transaction=True) as pipe:
+                queue(pipe)
+                results = pipe.execute()
+        else:
+            guarded_results = self.redis.execute_if_value(*guard, queue)
+            if guarded_results is None:
+                raise WriteGuardExpired("Redis write lease changed.")
+            results = guarded_results
 
         return {
             "op": "upsert",
@@ -261,6 +278,7 @@ __all__ = [
     "DEFAULT_OVERLAY_PREFIX",
     "DEFAULT_STREAM_NAME",
     "SnapshotOutOfDate",
+    "WriteGuardExpired",
     "WriteBehindStore",
     "utc_now_iso",
 ]

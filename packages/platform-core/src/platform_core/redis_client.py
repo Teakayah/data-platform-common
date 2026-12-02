@@ -10,7 +10,7 @@ from typing import Any, Callable, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import redis
-from redis.exceptions import RedisError, ResponseError
+from redis.exceptions import RedisError, ResponseError, WatchError
 
 from platform_core.config import ConfigError, get_environment, get_redis_url
 
@@ -63,6 +63,13 @@ class RedisClient(Protocol):
     def getdel(self, key: str) -> str | None: ...
     def replace(self, key: str, value: str) -> bool: ...
     def compare_and_set(self, key: str, expected: str, value: str, *, ttl_seconds: int) -> bool: ...
+    def execute_if_value(
+        self, key: str, expected: str, queue: Callable[[RedisPipelineProtocol], None],
+    ) -> list[Any] | None: ...
+    def requeue_if_current(
+        self, source: str, target: str, entry_id: str, overlay: str, pk: str,
+        expected: str, fields: dict[str, str],
+    ) -> str | None: ...
     def set(
         self,
         key: str,
@@ -290,6 +297,26 @@ class InMemoryRedisClient:
             if self.get(key) != expected:
                 return False
             return bool(self.set(key, value, ex=ttl_seconds))
+
+    def execute_if_value(
+        self, key: str, expected: str, queue: Callable[[RedisPipelineProtocol], None],
+    ) -> list[Any] | None:
+        with self._lock, self.pipeline() as pipe:
+            if self.get(key) != expected:
+                return None
+            queue(pipe)
+            return pipe.execute()
+
+    def requeue_if_current(
+        self, source: str, target: str, entry_id: str, overlay: str, pk: str,
+        expected: str, fields: dict[str, str],
+    ) -> str | None:
+        with self._lock:
+            if self.hget(overlay, pk) != expected or not self.xrange(source, min=entry_id, max=entry_id):
+                return None
+            queued = self.xadd(target, fields)
+            self.xdel(source, entry_id)
+            return queued
 
     def set(
         self,
@@ -704,6 +731,37 @@ class LiveRedisClient:
             "redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1",
             1, key, expected, value, ttl_seconds,
         ))
+
+    def execute_if_value(
+        self, key: str, expected: str, queue: Callable[[RedisPipelineProtocol], None],
+    ) -> list[Any] | None:
+        with self._client.pipeline() as pipe:
+            try:
+                pipe.watch(key)
+                if pipe.get(key) != expected:
+                    return None
+                pipe.multi()
+                queue(pipe)
+                return pipe.execute()
+            except WatchError:
+                return None
+
+    def requeue_if_current(
+        self, source: str, target: str, entry_id: str, overlay: str, pk: str,
+        expected: str, fields: dict[str, str],
+    ) -> str | None:
+        with self._client.pipeline() as pipe:
+            try:
+                pipe.watch(source, overlay)
+                if pipe.hget(overlay, pk) != expected or not pipe.xrange(source, min=entry_id, max=entry_id):
+                    return None
+                pipe.multi()
+                pipe.xadd(target, fields)
+                pipe.xdel(source, entry_id)
+                queued, _ = pipe.execute()
+                return queued
+            except WatchError:
+                return None
 
     def set(
         self,

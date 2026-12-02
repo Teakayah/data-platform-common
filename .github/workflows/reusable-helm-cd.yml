@@ -48,7 +48,15 @@ on:
         required: false
         type: boolean
         default: false
+      platform-common-repository:
+        type: string
+        default: ""
+      platform-common-ref:
+        type: string
+        default: ""
     secrets:
+      PLATFORM_COMMON_TOKEN:
+        required: false
       REGISTRY_USERNAME:
         required: false
       REGISTRY_PASSWORD:
@@ -62,9 +70,25 @@ permissions:
 jobs:
   helm-lint-and-schema:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.platform-common-repository != '' && 'app' || '.' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          path: ${{ inputs.platform-common-repository != '' && 'app' || '.' }}
+          persist-credentials: false
+
+      - name: Checkout shared platform source
+        if: inputs.platform-common-repository != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform-common-repository }}
+          ref: ${{ inputs.platform-common-ref }}
+          token: ${{ secrets.PLATFORM_COMMON_TOKEN || github.token }}
+          path: data-platform-common
+          persist-credentials: false
 
       - name: Set up Helm
         uses: azure/setup-helm@v4
@@ -86,10 +110,24 @@ jobs:
   build-scan-and-deploy:
     needs: helm-lint-and-schema
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.platform-common-repository != '' && 'app' || '.' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          path: ${{ inputs.platform-common-repository != '' && 'app' || '.' }}
+          persist-credentials: false
+
+      - name: Checkout shared platform source
+        if: inputs.platform-common-repository != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform-common-repository }}
+          ref: ${{ inputs.platform-common-ref }}
+          token: ${{ secrets.PLATFORM_COMMON_TOKEN || github.token }}
+          path: data-platform-common
           persist-credentials: false
 
       - name: Validate publication settings
@@ -122,8 +160,9 @@ jobs:
       - name: Build Python 3.11 multi-stage image
         uses: docker/build-push-action@v6
         with:
-          context: ${{ inputs.context }}
-          file: ${{ inputs.dockerfile }}
+          context: ${{ format('{0}{1}', inputs.platform-common-repository != '' && 'app/' || '', inputs.context) }}
+          file: ${{ format('{0}{1}', inputs.platform-common-repository != '' && 'app/' || '', inputs.dockerfile) }}
+          build-contexts: ${{ inputs.platform-common-repository != '' && 'platform_common=./data-platform-common' || '' }}
           push: false
           load: true
           tags: ${{ inputs.image-repository }}:${{ github.sha }}

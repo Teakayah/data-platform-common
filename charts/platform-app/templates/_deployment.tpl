@@ -130,6 +130,9 @@ spec:
               mountPath: {{ default "/var/data/snapshots" .Values.persistence.mountPath }}
               readOnly: {{ not $isSyncWorker }}
             {{- end }}
+            {{- with .extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: tmp-dir
           emptyDir: {}
@@ -137,6 +140,9 @@ spec:
         - name: data-volume
           persistentVolumeClaim:
             claimName: {{ include "platform-app.fullname" . }}
+        {{- end }}
+        {{- with .extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
 {{- end -}}
 {{- end -}}

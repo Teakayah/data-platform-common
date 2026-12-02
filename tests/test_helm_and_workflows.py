@@ -83,6 +83,11 @@ def test_helm_templates_and_reusable_workflows_and_constraints() -> None:
     assert 'nginx.ingress.kubernetes.io/affinity: "cookie"' in ing_tpl
     assert "whitelist-source-range" in ing_tpl
 
+    np_tpl = (CHART_DIR / "templates" / "_networkpolicy.tpl").read_text(encoding="utf-8")
+    assert ".allowedIngressComponents" in np_tpl
+    assert "podSelector:" in np_tpl
+    assert "app.kubernetes.io/component: {{ $comp }}" in np_tpl
+
     py_ci = yaml.safe_load((WORKFLOWS_DIR / "reusable-python-ci.yml").read_text(encoding="utf-8"))
     helm_cd = yaml.safe_load((WORKFLOWS_DIR / "reusable-helm-cd.yml").read_text(encoding="utf-8"))
     assert "workflow_call" in py_ci["on"] if "on" in py_ci else True in py_ci
@@ -129,7 +134,10 @@ def test_platform_chart_renders_as_dependency(tmp_path: Path) -> None:
         '{{- $worker := merge (dict "component" "sync-worker") $app }}\n'
         '{{ include "platform-app.deployment" $worker }}\n'
         '---\n'
-        '{{ include "platform-app.hpa" $worker }}'
+        '{{ include "platform-app.hpa" $worker }}\n'
+        '---\n'
+        '{{- $api := merge (dict "component" "api" "allowedIngressComponents" (list "ui")) $app }}\n'
+        '{{ include "platform-app.networkpolicy" $api }}'
     )
     (chart / "templates" / "platform.yaml").write_text(
         '{{- $app := index .Subcharts "platform-app" }}\n' + "\n---\n".join(includes), encoding="utf-8"
@@ -161,13 +169,25 @@ def test_platform_chart_renders_as_dependency(tmp_path: Path) -> None:
     assert worker["image"] == "ghcr.io/org/platform-sync-worker:1.0.0"
     assert worker["volumeMounts"][-1]["readOnly"] is False
 
-    for kind in {"Service", "Ingress", "NetworkPolicy", "PodDisruptionBudget", "HorizontalPodAutoscaler", "PersistentVolumeClaim", "ConfigMap", "ServiceAccount"}:
+    for kind in {"Service", "Ingress", "PodDisruptionBudget", "HorizontalPodAutoscaler", "PersistentVolumeClaim", "ConfigMap", "ServiceAccount"}:
         assert sum(item["kind"] == kind for item in manifests) == 1
+    assert sum(item["kind"] == "NetworkPolicy" for item in manifests) == 2
     ingress = next(item for item in manifests if item["kind"] == "Ingress")
     assert ingress["metadata"]["annotations"]["nginx.ingress.kubernetes.io/affinity"] == "cookie"
-    network = next(item for item in manifests if item["kind"] == "NetworkPolicy")
+    netpols = [item for item in manifests if item["kind"] == "NetworkPolicy"]
+    network = next(np for np in netpols if not np["metadata"]["name"].endswith("-api"))
     sources = network["spec"]["ingress"][0]["from"]
     assert {source["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] for source in sources} == {"platform", "ingress-nginx"}
+    api_netpol = next(np for np in netpols if np["metadata"]["name"].endswith("-api"))
+    api_sources = api_netpol["spec"]["ingress"][0]["from"]
+    assert any(
+        s.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component") == "ui"
+        for s in api_sources
+    )
+    assert not any(
+        s.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "platform"
+        for s in api_sources
+    )
 
     for override, expected in [("auth.enableMockAuth=true", "enableMockAuth"), ("config.ENVIRONMENT=development", "managed by the platform chart")]:
         denied = subprocess.run([*command, "--set", f"platform-app.{override}"], capture_output=True, text=True, timeout=20)

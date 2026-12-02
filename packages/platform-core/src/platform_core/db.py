@@ -141,16 +141,18 @@ class ReadOnlyDuckDBManager:
         """Open ``new_path`` with ``read_only=True`` and atomically replace the active connection."""
         resolved = Path(new_path).resolve()
         with self._lock:
-            same_path = self._path is not None and self._path.resolve() == resolved
-            if same_path and self._conn is not None:
-                # DuckDB caches DatabaseInstance by path while any connection is open;
-                # close the old connection first when reloading an os.replace()'d path.
-                self._conn.close()
-                self._conn = None
-
-            new_conn = duckdb.connect(str(resolved), read_only=True)
-            detected_watermark = watermark_iso or self._read_metadata(new_conn, "watermark_iso")
-            generation = int(self._read_metadata(new_conn, "generation") or 0)
+            # A fresh root catalog prevents the global file connection cache from
+            # reusing an old inode while another local reader still has it open.
+            new_conn = duckdb.connect()
+            try:
+                escaped_path = str(resolved).replace("'", "''")
+                new_conn.execute(f"ATTACH '{escaped_path}' AS platform_snapshot (READ_ONLY)")
+                new_conn.execute("USE platform_snapshot")
+                detected_watermark = watermark_iso or self._read_metadata(new_conn, "watermark_iso")
+                generation = int(self._read_metadata(new_conn, "generation") or 0)
+            except Exception:
+                new_conn.close()
+                raise
 
             old_conn = self._conn
             self._conn = new_conn
@@ -222,6 +224,11 @@ class ReadOnlyDuckDBManager:
                 # Names are validated above. The primary key value is bound.
                 return self.query_dicts(f"SELECT * FROM {q_table} WHERE {q_pk} = ?", [pk_value]), self._generation  # nosec B608
             except duckdb.CatalogException:
+                return [], self._generation
+            except duckdb.BinderException:
+                # Older snapshots give empty tables a placeholder id column.
+                if self.query(f"SELECT 1 FROM {q_table} LIMIT 1"):  # nosec B608
+                    raise
                 return [], self._generation
 
 

@@ -19,6 +19,10 @@ IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 DEFAULT_DLQ_STREAM = "stream:pending_sync:dlq"
 
 
+class WarehouseUnavailable(RuntimeError):
+    """Warehouse connectivity failed and pending writes must be retried later."""
+
+
 def validate_identifier(name: str, *, kind: str = "identifier") -> str:
     """Strictly whitelist SQL identifiers matching ``^[a-zA-Z_][a-zA-Z0-9_]*$``."""
     if not isinstance(name, str) or not IDENT_RE.fullmatch(name):
@@ -124,6 +128,33 @@ class InMemoryWarehouseSink:
         return [dict(row) for row in bucket.values()]
 
 
+class RedisDemoWarehouseSink:
+    """Persistent synthetic warehouse for development with an AOF-backed Redis server."""
+
+    def __init__(self, redis: RedisClient, *, key_prefix: str, tables: Sequence[str]) -> None:
+        self.redis = redis
+        self.key_prefix = key_prefix
+        self.tables = frozenset(tables)
+
+    def _key(self, table: str) -> str:
+        if table not in self.tables:
+            raise ValueError("Unknown demo warehouse table.")
+        return f"{self.key_prefix}:{table}"
+
+    def apply_batch(self, operations: Sequence[SyncOperation]) -> None:
+        with self.redis.pipeline() as pipe:
+            for operation in operations:
+                key = self._key(operation.table)
+                if operation.op == "upsert":
+                    pipe.hset(key, operation.pk_value, json.dumps(operation.payload))
+                else:
+                    pipe.hdel(key, operation.pk_value)
+            pipe.execute()
+
+    def fetch_table_rows(self, table: str) -> list[dict[str, Any]]:
+        return [json.loads(row) for row in self.redis.hgetall(self._key(table)).values()]
+
+
 class DatabricksSQLWarehouseSink:
     """Durable Databricks SQL Warehouse sink using strict identifier whitelisting & parameterized SQL."""
 
@@ -148,16 +179,44 @@ class DatabricksSQLWarehouseSink:
         t = validate_identifier(table, kind="table")
         return f"`{self.catalog}`.`{self.schema}`.`{t}`"
 
-    def _get_connection(self) -> Any:
-        if self._connection_factory is not None:
-            return self._connection_factory()
-        from databricks import sql as databricks_sql  # type: ignore[import-untyped]
+    @classmethod
+    def from_service_principal(
+        cls, *, catalog: str, schema: str, host: str, warehouse_id: str, client_id: str, client_secret: str,
+    ) -> DatabricksSQLWarehouseSink:
+        """Bind the sink to a Databricks OAuth service principal."""
+        from urllib.parse import urlsplit
 
-        return databricks_sql.connect(
-            server_hostname=self.server_hostname,
-            http_path=self.http_path,
-            access_token=self.access_token,
-        )
+        from databricks import sql
+        from databricks.sdk.core import Config
+
+        url = urlsplit(host)
+        if (url.scheme != "https" or not url.hostname or url.username or url.password
+                or url.path not in ("", "/") or url.query or url.fragment
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", warehouse_id)):
+            raise ValueError("Warehouse sync requires an HTTPS workspace origin and valid warehouse ID.")
+        oauth = Config(host=host, client_id=client_id, client_secret=client_secret, auth_type="oauth-m2m")
+
+        def connect():
+            return sql.connect(
+                server_hostname=url.hostname, http_path=f"/sql/1.0/warehouses/{warehouse_id}",
+                credentials_provider=lambda: oauth.authenticate,
+            )
+
+        return cls(catalog=catalog, schema=schema, connection_factory=connect)
+
+    def _get_connection(self) -> Any:
+        try:
+            if self._connection_factory is not None:
+                return self._connection_factory()
+            from databricks import sql as databricks_sql  # type: ignore[import-untyped]
+
+            return databricks_sql.connect(
+                server_hostname=self.server_hostname,
+                http_path=self.http_path,
+                access_token=self.access_token,
+            )
+        except Exception as exc:
+            raise WarehouseUnavailable("Unable to connect to the sync warehouse.") from exc
 
     def build_merge_sql(
         self,
@@ -388,11 +447,15 @@ class PlatformSyncWorker:
 
         try:
             self.sink.apply_batch(ops)
+        except WarehouseUnavailable:
+            raise
         except Exception:
             # Preserve stream order while a failed operation is pending.
             for op in ops:
                 try:
                     self.sink.apply_batch([op])
+                except WarehouseUnavailable:
+                    raise
                 except Exception as item_exc:
                     moved = self._handle_failed_op(op, raw_by_id[op.stream_id], item_exc)
                     if moved:
@@ -466,8 +529,10 @@ __all__ = [
     "IDENT_RE",
     "InMemoryWarehouseSink",
     "PlatformSyncWorker",
+    "RedisDemoWarehouseSink",
     "SnapshotRebuildResult",
     "SyncOperation",
     "WarehouseSink",
+    "WarehouseUnavailable",
     "validate_identifier",
 ]

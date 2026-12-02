@@ -43,6 +43,9 @@ spec:
     - host: {{ .Values.ingress.host }}
       http:
         paths:
+          {{- with .extraIngressPaths }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
           - path: /
             pathType: Prefix
             backend:
