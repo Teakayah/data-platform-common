@@ -7,7 +7,7 @@
     "cancel": "Cancel",
     "sign_out": "Sign out",
     "sign_in_entra": "Sign in with Microsoft Entra ID",
-    "dev_personas": "Development Mock Personas",
+    "dev_personas": "Demo sign-in",
     "sign_in_as": "Sign in as {name}",
     "stale_warning": "Cached snapshot may be stale",
     "status_healthy": "Healthy",

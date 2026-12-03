@@ -1,0 +1,166 @@
+/* Streamlit surfaces shared by Portal and Admin Console. */
+.stApp {
+  --editorial-gutter: clamp(1rem, 3.7vw, 3rem);
+  --editorial-radius: 3px;
+}
+
+.stApp [data-testid="stMainBlockContainer"] {
+  max-width: 1280px;
+  padding: 1.2rem var(--editorial-gutter) 3rem;
+}
+
+.stApp [data-testid="stHeader"] { display: none; }
+
+.stApp :is(h1, h2, h3, h4) {
+  color: var(--ink);
+  font-family: var(--font-display);
+  font-weight: 500;
+  letter-spacing: -.028em;
+  line-height: 1.12;
+  overflow-wrap: anywhere;
+}
+
+.stApp h1 { font-size: clamp(2rem, 4.15vw, 3.55rem); }
+.stApp h2 { font-size: clamp(1.4rem, 2.5vw, 2.1rem); }
+.stApp h3 { font-size: clamp(1.15rem, 1.6vw, 1.45rem); }
+.stApp :is(h1, h2, h3) { padding-block: .2rem .35rem; }
+.stApp :is(p, li, label, button, input, textarea) { font-family: var(--font-sans); }
+.stApp [data-testid="stMarkdownContainer"] > p { color: inherit; }
+.stApp [data-testid="stCaptionContainer"] { opacity: 1; }
+.stApp [data-testid="stCaptionContainer"] :is(p, small) { color: var(--ink-60); opacity: 1; }
+.stApp :is(code, pre, [data-testid="stMetricValue"]) { font-family: var(--font-mono); }
+.stApp :is(code, pre) { background: var(--paper-deep); color: var(--ink); }
+.stApp code { overflow-wrap: anywhere; }
+.stApp [data-testid="stMarkdownContainer"] a { color: var(--accent-ink); }
+.stApp hr { border-color: var(--ink-20); }
+
+.stApp :is(button, a, input, textarea, select, summary):focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+
+.stApp :is([data-testid="stButton"], [data-testid="stFormSubmitButton"], [data-testid="stLinkButton"]) :is(button, a) {
+  min-height: 36px;
+  padding: .35rem .8rem;
+  border: 1px solid var(--border-control);
+  border-radius: var(--editorial-radius);
+  background: var(--paper);
+  color: var(--ink);
+  font: 650 .83rem/1.3 var(--font-sans);
+  white-space: normal;
+  transition: background-color 120ms, border-color 120ms, color 120ms;
+}
+
+.stApp :is([data-testid="stButton"], [data-testid="stFormSubmitButton"], [data-testid="stLinkButton"]) :is(button, a):hover:not(:disabled) {
+  border-color: var(--accent-ink);
+  background: var(--accent-wash);
+  color: var(--accent-ink);
+}
+
+.stApp :is([data-testid="stButton"], [data-testid="stFormSubmitButton"], [data-testid="stLinkButton"])
+  :is([kind="primary"], [data-testid="stBaseButton-primary"], [data-testid="stBaseLinkButton-primary"]) {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.stApp [data-baseweb="input"],
+.stApp [data-baseweb="base-input"],
+.stApp [data-baseweb="textarea"],
+.stApp [data-baseweb="select"] > div,
+.stApp [data-baseweb="popover"] [role="listbox"] {
+  border-color: var(--border-control);
+  border-radius: var(--editorial-radius);
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.stApp :is(input, textarea, [data-baseweb="select"], [role="option"]) { color: var(--ink); }
+.stApp :is(input, textarea)::placeholder { color: var(--ink-60); opacity: 1; }
+.stApp [data-testid="stWidgetLabel"] :is(p, span) { color: var(--ink); font-size: .83rem; font-weight: 650; }
+.stApp [data-baseweb="select"] svg { fill: var(--ink-60); }
+.stApp [data-testid="stVerticalBlockBorderWrapper"] { border-color: var(--ink-20); }
+.stApp [data-testid="stExpander"] details { border-color: var(--ink-20); border-radius: var(--editorial-radius); }
+.stApp [data-testid="stExpander"] summary { background: var(--paper-deep); color: var(--ink); }
+.stApp [data-testid="stAlert"] { overflow-wrap: anywhere; }
+
+.st-key-platform_masthead {
+  border-bottom: 1px solid var(--ink-20);
+  padding: .55rem 0 0;
+  margin-bottom: .5rem;
+}
+
+.platform-brand { display: flex; align-items: center; gap: .6rem; min-height: 44px; }
+.platform-brand > strong { font: 600 clamp(1.15rem, 2.4vw, 1.6rem)/1.1 var(--font-display); }
+.platform-default-logo { flex: 0 0 auto; width: 34px; height: 34px; }
+.platform-account { color: var(--ink-60); font: .76rem/1.4 var(--font-sans); overflow-wrap: anywhere; }
+
+.stApp :is(.st-key-platform_language, .st-key-platform_theme) [data-testid="stButton"] button {
+  min-width: 40px;
+  min-height: 34px;
+  border-radius: 0;
+  padding-inline: .48rem;
+  font-size: .73rem;
+}
+
+.stApp .st-key-platform_nav :is([data-testid="stButton"], [data-testid="stLinkButton"]) :is(button, a) {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-80);
+  min-height: 38px;
+}
+
+.stApp .st-key-platform_nav :is([data-testid="stButton"], [data-testid="stLinkButton"]) :is(button, a):hover {
+  border-color: var(--ink-20);
+  color: var(--accent-ink);
+}
+
+.stApp .st-key-platform_nav [data-testid="stButton"] :is(button[kind="primary"], [data-testid="stBaseButton-primary"]) {
+  border-bottom-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.platform-footer { border-top: 1px solid var(--ink-20); padding-top: .9rem; margin-top: 1.75rem; color: var(--ink-60); font-size: .78rem; }
+.stApp :is(.st-key-portal_hero, .st-key-platform_signin_intro) {
+  border: 1px solid var(--ink-20);
+  border-top: 2px solid var(--ink);
+  padding: clamp(1rem, 3.1vw, 2.25rem);
+  background: var(--paper-deep);
+}
+
+.stApp .st-key-platform_signin_panel {
+  padding: clamp(1rem, 2vw, 1.5rem);
+  border: 1px solid var(--ink-20);
+  border-top: 2px solid var(--ink);
+}
+
+.stApp .st-key-platform_personas button { text-align: start; justify-content: flex-start; min-height: 42px; }
+.stApp .st-key-platform_logo_fallback { display: none; }
+
+.platform-status-heading { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .8rem; }
+.stApp .platform-status-heading h2 { margin: 0; padding: 0; font-size: clamp(1.15rem, 1.7vw, 1.5rem); }
+.platform-state {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  font: 700 .76rem/1.2 var(--font-sans);
+  padding: .27rem .5rem;
+  color: var(--accent-ink);
+  background: var(--accent-wash);
+}
+.platform-state::before { content: ""; width: .42rem; height: .42rem; border-radius: 50%; background: currentColor; }
+.platform-state-healthy { color: var(--forest); background: var(--forest-wash); }
+.platform-state-degraded { color: var(--ink); background: var(--ochre-wash); }
+.platform-state-degraded::before { background: var(--ochre); }
+.platform-status-time, .platform-status-detail { margin: .45rem 0 0; color: var(--ink-60); font-size: .78rem; overflow-wrap: anywhere; }
+
+@media (max-width: 680px) {
+  .stApp [data-testid="stMainBlockContainer"] { padding-top: .8rem; }
+  .stApp .st-key-platform_nav [data-testid="stButton"] button { padding-inline: .55rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stApp :is(button, a) { transition: none; }
+}

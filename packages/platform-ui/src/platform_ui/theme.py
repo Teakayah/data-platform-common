@@ -21,6 +21,7 @@ from platform_ui.tokens import (
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 FONTS_CSS_PATH = ASSETS_DIR / "fonts.css"
+EDITORIAL_CSS_PATH = ASSETS_DIR / "editorial.css"
 
 GOOGLE_FONTS_IMPORT = (
     '@import url("https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600'
@@ -210,6 +211,7 @@ def build_theme_css(
         "  border: 1px solid var(--border-control);\n"
         "  padding: 16px;\n"
         "}\n"
+        f"{EDITORIAL_CSS_PATH.read_text(encoding='utf-8')}\n"
         "</style>"
     )
 
@@ -229,7 +231,7 @@ def inject_theme_css(
         theme_mode=resolved_mode,
         airgapped=airgapped,
     )
-    st.markdown(css, unsafe_allow_html=True)
+    st.html(css)
     return css
 
 
