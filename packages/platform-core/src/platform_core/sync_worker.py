@@ -491,6 +491,7 @@ class PlatformSyncWorker:
         *,
         duckdb_manager: ReadOnlyDuckDBManager | None = None,
         watermark_iso: str | None = None,
+        table_columns: Mapping[str, Mapping[str, str]] | None = None,
     ) -> SnapshotRebuildResult:
         """Publish a snapshot and prune only captured, committed overlay revisions."""
         resolved_watermark = watermark_iso or utc_now_iso()
@@ -505,7 +506,9 @@ class PlatformSyncWorker:
             tables_data[table] = rows
             table_counts[table] = len(rows)
 
-        built_path = build_snapshot_db(snapshot_path, tables_data, resolved_watermark, generation=generation)
+        built_path = build_snapshot_db(
+            snapshot_path, tables_data, resolved_watermark, generation=generation, table_columns=table_columns,
+        )
         if duckdb_manager is not None:
             duckdb_manager.swap_snapshot(built_path, watermark_iso=resolved_watermark)
 

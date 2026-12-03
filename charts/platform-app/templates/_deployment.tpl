@@ -57,6 +57,7 @@ spec:
               containerPort: {{ default .Values.service.targetPort .port }}
               protocol: TCP
           {{- end }}
+          {{- $redisCA := .Values.redis.tls.caSecret | default dict }}
           # Explicit env / secretKeyRef only (no envFrom)
           env:
             - name: ENVIRONMENT
@@ -87,15 +88,20 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.redis.urlSecret.name | quote }}
                   key: {{ .Values.redis.urlSecret.key | quote }}
+            {{- if $redisCA.name }}
+            - name: REDIS_TLS_CA_FILE
+              value: /etc/platform/redis/ca.crt
+            {{- end }}
             {{- range $k, $v := .Values.config }}
-            {{- if has $k (list "ENVIRONMENT" "ENABLE_MOCK_AUTH" "TENANT_ID" "CLIENT_ID" "API_AUDIENCE" "REDIS_PASSWORD" "REDIS_URL") }}
+            {{- if has $k (list "ENVIRONMENT" "ENABLE_MOCK_AUTH" "TENANT_ID" "CLIENT_ID" "API_AUDIENCE" "REDIS_PASSWORD" "REDIS_URL" "REDIS_TLS_CA_FILE") }}
             {{- fail (printf "config.%s is managed by the platform chart" $k) }}
             {{- end }}
             - name: {{ $k }}
               value: {{ $v | quote }}
             {{- end }}
             {{- range $k, $ref := .Values.secrets }}
-            {{- if or (has $k (list "ENVIRONMENT" "ENABLE_MOCK_AUTH" "TENANT_ID" "CLIENT_ID" "API_AUDIENCE" "REDIS_PASSWORD" "REDIS_URL")) (hasKey $.Values.config $k) }}
+            {{- if $ref }}
+            {{- if or (has $k (list "ENVIRONMENT" "ENABLE_MOCK_AUTH" "TENANT_ID" "CLIENT_ID" "API_AUDIENCE" "REDIS_PASSWORD" "REDIS_URL" "REDIS_TLS_CA_FILE")) (hasKey $.Values.config $k) }}
             {{- fail (printf "secrets.%s duplicates an environment variable" $k) }}
             {{- end }}
             - name: {{ $k }}
@@ -103,6 +109,7 @@ spec:
                 secretKeyRef:
                   name: {{ $ref.name }}
                   key: {{ $ref.key }}
+            {{- end }}
             {{- end }}
           {{- if and (not $isSyncWorker) .livenessPath }}
           livenessProbe:
@@ -130,6 +137,11 @@ spec:
               mountPath: {{ default "/var/data/snapshots" .Values.persistence.mountPath }}
               readOnly: {{ not $isSyncWorker }}
             {{- end }}
+            {{- if $redisCA.name }}
+            - name: redis-ca
+              mountPath: /etc/platform/redis
+              readOnly: true
+            {{- end }}
             {{- with .extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -140,6 +152,14 @@ spec:
         - name: data-volume
           persistentVolumeClaim:
             claimName: {{ include "platform-app.fullname" . }}
+        {{- end }}
+        {{- if $redisCA.name }}
+        - name: redis-ca
+          secret:
+            secretName: {{ $redisCA.name }}
+            items:
+              - key: {{ default "ca.crt" $redisCA.key }}
+                path: ca.crt
         {{- end }}
         {{- with .extraVolumes }}
         {{- toYaml . | nindent 8 }}

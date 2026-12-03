@@ -48,6 +48,14 @@ on:
         required: false
         type: boolean
         default: false
+      require-site-values:
+        description: Require site-specific Helm values before applying to Kubernetes
+        type: boolean
+        default: false
+      deployment-components:
+        description: Space-separated application workload components to verify after Helm deploy
+        type: string
+        default: ""
       platform-common-repository:
         type: string
         default: ""
@@ -62,6 +70,8 @@ on:
       REGISTRY_PASSWORD:
         required: false
       KUBECONFIG_B64:
+        required: false
+      HELM_SITE_VALUES_B64:
         required: false
 
 permissions:
@@ -138,6 +148,8 @@ jobs:
           REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          HELM_SITE_VALUES_B64: ${{ secrets.HELM_SITE_VALUES_B64 }}
+          REQUIRE_SITE_VALUES: ${{ inputs.require-site-values }}
         run: |
           if [[ ! "$IMAGE_REPOSITORY" =~ ^ghcr\.io/[a-z0-9._/-]+$ ]]; then
             echo "::error::Expected a lowercase GHCR repository."
@@ -149,10 +161,21 @@ jobs:
             echo "::error::Both GHCR credentials are required to publish or deploy."
             exit 1
           fi
+          if [[ "$DEPLOY" == "true" && "$REQUIRE_SITE_VALUES" == "true" && -z "$HELM_SITE_VALUES_B64" ]]; then
+            echo "::error::HELM_SITE_VALUES_B64 is required when deploying this chart."
+            exit 1
+          fi
           if [[ "$DEPLOY" == "true" && -z "$KUBECONFIG_B64" ]]; then
             echo "::error::KUBECONFIG_B64 is required when deploying."
             exit 1
           fi
+
+      - name: Record the shared build revision
+        id: build-source
+        if: inputs.platform-common-repository != ''
+        run: |
+          revision=$(git -C ../data-platform-common rev-parse HEAD)
+          echo "platform_common_revision=$revision" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -168,6 +191,10 @@ jobs:
           tags: ${{ inputs.image-repository }}:${{ github.sha }}
           build-args: |
             PYTHON_VERSION=3.11
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.teakayah.data-platform.common.revision=${{ steps.build-source.outputs.platform_common_revision }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -192,6 +219,7 @@ jobs:
         id: publish
         env:
           IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+          PLATFORM_COMMON_REVISION: ${{ steps.build-source.outputs.platform_common_revision }}
         run: |
           tag="$IMAGE_REPOSITORY:$GITHUB_SHA"
           push_output=$(docker push "$tag")
@@ -202,16 +230,35 @@ jobs:
             exit 1
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          evidence="$RUNNER_TEMP/platform-release-evidence"
+          mkdir -p "$evidence"
+          image="$IMAGE_REPOSITORY@$digest"
+          python3 - "$evidence/image.json" "$image" "$GITHUB_SHA" "$PLATFORM_COMMON_REVISION" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          path, image, revision, shared_revision = sys.argv[1:]
+          evidence = {"image": image, "app_revision": revision, "platform_common_revision": shared_revision}
+          Path(path).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+          PY
+          printf 'Scanned release image `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Deploy digest-pinned Helm release
         if: inputs.deploy
         uses: azure/setup-helm@v4
         with:
           version: v3.22.1
+      - name: Set up kubectl for rollout verification
+        if: inputs.deploy && inputs.deployment-components != ''
+        uses: azure/setup-kubectl@v4
+
       - name: Execute Helm upgrade with immutable image digest
         if: inputs.deploy
         env:
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          HELM_SITE_VALUES_B64: ${{ secrets.HELM_SITE_VALUES_B64 }}
+          REQUIRE_SITE_VALUES: ${{ inputs.require-site-values }}
           RELEASE_NAME: ${{ inputs.release-name }}
           CHART_PATH: ${{ inputs.chart-path }}
           NAMESPACE: ${{ inputs.namespace }}
@@ -220,10 +267,18 @@ jobs:
           HELM_VALUES_PREFIX: ${{ inputs.values-prefix }}
           IMAGE_REPOSITORY: ${{ inputs.image-repository }}
           IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          DEPLOYMENT_COMPONENTS: ${{ inputs.deployment-components }}
         run: |
           KUBECONFIG=$(mktemp)
           export KUBECONFIG
-          trap 'rm -f "$KUBECONFIG"' EXIT
+          site_values=$(mktemp)
+          trap 'rm -f "$KUBECONFIG" "$site_values"' EXIT
+          values_args=(-f "$CHART_PATH/$VALUES_FILE")
+          if [[ -n "$HELM_SITE_VALUES_B64" ]]; then
+            printf '%s' "$HELM_SITE_VALUES_B64" | base64 --decode > "$site_values"
+            values_args+=(-f "$site_values")
+          fi
+          unset HELM_SITE_VALUES_B64
           chmod 600 "$KUBECONFIG"
           printf '%s' "$KUBECONFIG_B64" | base64 --decode > "$KUBECONFIG"
           unset KUBECONFIG_B64
@@ -231,8 +286,23 @@ jobs:
           helm upgrade --install "$RELEASE_NAME" "$CHART_PATH" \
             --namespace "$NAMESPACE" \
             --create-namespace \
-            -f "$CHART_PATH/$VALUES_FILE" \
+            "${values_args[@]}" \
             --set-string "${HELM_VALUES_PREFIX}environment=$DEPLOY_ENVIRONMENT" \
             --set-string "${HELM_VALUES_PREFIX}image.repository=$IMAGE_REPOSITORY" \
             --set-string "${HELM_VALUES_PREFIX}image.digest=$IMAGE_DIGEST" \
             --atomic --timeout 5m
+          if [[ -n "$DEPLOYMENT_COMPONENTS" ]]; then
+            read -r -a components <<< "$DEPLOYMENT_COMPONENTS"
+            python3 ../data-platform-common/scripts/verify_deployment.py \
+              --namespace "$NAMESPACE" --release "$RELEASE_NAME" \
+              --image "$IMAGE_REPOSITORY@$IMAGE_DIGEST" --components "${components[@]}" \
+              --output "$RUNNER_TEMP/platform-release-evidence/rollout.json"
+          fi
+
+      - name: Upload release evidence
+        if: always() && steps.publish.outputs.digest != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-release-evidence
+          path: ${{ runner.temp }}/platform-release-evidence/
+          if-no-files-found: error

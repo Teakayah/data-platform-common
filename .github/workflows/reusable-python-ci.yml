@@ -23,6 +23,10 @@ on:
         required: false
         type: string
         default: ""
+      requirements-dev-file:
+        description: Optional development requirements path
+        type: string
+        default: ""
       bandit-targets:
         description: Space-separated directories to scan with bandit
         required: false
@@ -67,6 +71,7 @@ jobs:
       COMMON_SOURCE: ${{ inputs.platform-common-repository != '' && format('{0}/data-platform-common', github.workspace) || '' }}
       CONSTRAINTS: ${{ inputs.constraints-file }}
       REQUIREMENTS: ${{ inputs.requirements-file }}
+      DEV_REQUIREMENTS: ${{ inputs.requirements-dev-file }}
     defaults:
       run:
         working-directory: ${{ format('{0}{1}', inputs.platform-common-repository != '' && 'app/' || '', inputs.working-directory) }}
@@ -107,8 +112,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -n "$COMMON_SOURCE" ]; then
+            extra_constraints=()
+            if [ -f "$CONSTRAINTS" ]; then extra_constraints=(-c "$CONSTRAINTS"); fi
             CONSTRAINTS="$COMMON_SOURCE/constraints/platform-constraints.txt"
-            pip install -c "$CONSTRAINTS" -e "$COMMON_SOURCE/packages/platform-core[databricks]" \
+            pip install -c "$CONSTRAINTS" "${extra_constraints[@]}" -e "$COMMON_SOURCE/packages/platform-core[databricks]" \
               -e "$COMMON_SOURCE/packages/platform-ui" -r "$REQUIREMENTS"
           elif [ -n "$REQUIREMENTS" ]; then
             pip install -r "$REQUIREMENTS" -c "$CONSTRAINTS"
@@ -118,6 +125,9 @@ jobs:
           fi
           if [ -f "packages/platform-ui/pyproject.toml" ]; then
             pip install -e packages/platform-ui -c "$CONSTRAINTS"
+          fi
+          if [ -n "$DEV_REQUIREMENTS" ]; then
+            pip install -c "$CONSTRAINTS" -r "$DEV_REQUIREMENTS"
           fi
           pip install -c "$CONSTRAINTS" ruff bandit pip-audit pytest pytest-cov jsonschema pyyaml
 

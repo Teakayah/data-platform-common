@@ -925,7 +925,7 @@ def get_redis_client(
         return LiveRedisClient(
             resolved_url,
             password=password,
-            ssl_ca_certs=ssl_ca_certs,
+            ssl_ca_certs=ssl_ca_certs or os.getenv("REDIS_TLS_CA_FILE") or None,
         )
 
     use_memory = (

@@ -44,6 +44,7 @@ def build_snapshot_db(
     watermark_iso: str,
     *,
     generation: int = 0,
+    table_columns: Mapping[str, Mapping[str, str]] | None = None,
 ) -> Path:
     """Build a fresh DuckDB snapshot atomically via temp file + ``os.replace``."""
     target = Path(path)
@@ -64,13 +65,14 @@ def build_snapshot_db(
         for table_name, rows in tables_dict.items():
             q_table = _quote_ident(table_name)
             row_list = [dict(r) for r in rows]
-            if not row_list:
+            declared = (table_columns or {}).get(table_name, {})
+            if not row_list and not declared:
                 conn.execute(f"CREATE TABLE {q_table} (id VARCHAR)")
                 continue
 
             # Preserve deterministic column ordering across all rows
-            columns: list[str] = []
-            seen: set[str] = set()
+            columns = list(declared)
+            seen = set(columns)
             for row in row_list:
                 for col in row.keys():
                     _validate_ident(col)
@@ -80,10 +82,18 @@ def build_snapshot_db(
 
             col_defs = []
             for col in columns:
-                col_type = _infer_duckdb_type([r.get(col) for r in row_list])
+                values = [row.get(col) for row in row_list]
+                if any(value is not None for value in values):
+                    col_type = _infer_duckdb_type(values)
+                else:
+                    col_type = declared.get(col, "VARCHAR")
+                if col_type not in {"VARCHAR", "BOOLEAN", "BIGINT", "DOUBLE", "INTEGER", "TIMESTAMP"}:
+                    raise ValueError("Unsupported DuckDB snapshot column type.")
                 col_defs.append(f"{_quote_ident(col)} {col_type}")
 
             conn.execute(f"CREATE TABLE {q_table} ({', '.join(col_defs)})")
+            if not row_list:
+                continue
             placeholders = ", ".join(["?"] * len(columns))
             col_list_sql = ", ".join(_quote_ident(c) for c in columns)
             # Names are validated above and every value uses a parameter.
