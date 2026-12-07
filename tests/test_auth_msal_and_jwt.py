@@ -774,3 +774,23 @@ def test_configure_browser_auth_guards_and_env_cache_key(monkeypatch: pytest.Mon
         assert auth_prod is not auth_staging
     finally:
         configure_browser_auth.cache_clear()
+
+
+def test_safe_external_href_validation() -> None:
+    from platform_core.auth import safe_external_href
+
+    assert safe_external_href("https://app.powerbi.com/groups/me") == "https://app.powerbi.com/groups/me"
+    assert safe_external_href("http://localhost:8501/?tab=overview") == "http://localhost:8501/?tab=overview"
+    assert safe_external_href("/api/v1/auth/login") == "/api/v1/auth/login"
+    assert safe_external_href("  https://example.org/path  ") == "https://example.org/path"
+
+    assert safe_external_href(None) is None
+    assert safe_external_href("") is None
+    assert safe_external_href("   ") is None
+    assert safe_external_href("javascript:alert(1)") is None
+    assert safe_external_href("data:text/html,<script>alert(1)</script>") is None
+    assert safe_external_href("//evil.example.com/phish") is None
+    assert safe_external_href("/ok\r\nInjected: header") is None
+    assert safe_external_href("/path\tsegment") is None
+    assert safe_external_href("https://[invalid") is None
+    assert safe_external_href("https://example.org\\bad") is None

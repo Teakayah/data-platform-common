@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-import os
+import ast
+import re
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Mapping, Protocol
 
 import httpx
 import streamlit as st
+from platform_core.config import is_airgapped_mode as _core_is_airgapped_mode
+from platform_core.http_client import create_sync_client
 
 from platform_ui.tokens import (
     ALLOWED_THEME_MODES,
@@ -24,8 +28,8 @@ FONTS_CSS_PATH = ASSETS_DIR / "fonts.css"
 EDITORIAL_CSS_PATH = ASSETS_DIR / "editorial.css"
 
 GOOGLE_FONTS_IMPORT = (
-    '@import url("https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600'
-    '&family=Manrope:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap");'
+    '@import url("https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,500;9..144,600'
+    '&family=Manrope:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap");'
 )
 
 DEFAULT_BRAND_PROFILE: dict[str, Any] = {
@@ -43,8 +47,8 @@ DEFAULT_BRAND_PROFILE: dict[str, Any] = {
 
 
 def is_airgapped_mode() -> bool:
-    """Return True when ``AIRGAPPED_MODE=true`` (uses local ``assets/fonts.css``)."""
-    return os.getenv("AIRGAPPED_MODE", "").strip().lower() == "true"
+    """Return True when ``AIRGAPPED_MODE=true`` (delegates to ``platform_core.config``)."""
+    return _core_is_airgapped_mode()
 
 
 class ThemePreferences(Protocol):
@@ -52,22 +56,73 @@ class ThemePreferences(Protocol):
     def save(self, mode: str) -> None: ...
 
 
+_THEME_COOKIE_NAME = "platform_theme_mode"
+
+
+def _normalize_theme_choice(raw: Any) -> str | None:
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in ALLOWED_THEME_MODES:
+            return val
+    return None
+
+
+def _read_cookie_theme_mode() -> str | None:
+    try:
+        cookies = getattr(st.context, "cookies", None) or {}
+        return _normalize_theme_choice(cookies.get(_THEME_COOKIE_NAME))
+    except Exception:
+        return None
+
+
+def _read_session_theme() -> tuple[str | None, bool]:
+    try:
+        mode = _normalize_theme_choice(st.session_state.get("_platform_theme_mode"))
+        explicit = bool(st.session_state.get("_platform_theme_explicit"))
+        return mode, explicit
+    except Exception:
+        return None, False
+
+
+def _write_session_theme(mode: str, *, explicit: bool | None = None) -> None:
+    try:
+        st.session_state["_platform_theme_mode"] = mode
+        if explicit is not None:
+            st.session_state["_platform_theme_explicit"] = explicit
+    except Exception:
+        pass
+
+
 def get_theme_mode(default: str = "system", *, preferences: ThemePreferences | None = None) -> str:
-    """Load the signed-in user's saved theme, or use Streamlit session state."""
-    mode = (preferences.load() or default) if preferences is not None else st.session_state.get("_platform_theme_mode", default)
-    val = str(mode).strip().lower()
-    return val if val in ALLOWED_THEME_MODES else "system"
+    """Resolve active theme across session state, durable store, browser cookie, and default."""
+    fallback = _normalize_theme_choice(default) or "system"
+    session_mode, is_explicit = _read_session_theme()
+    saved_mode = _normalize_theme_choice(preferences.load()) if preferences is not None else None
+    cookie_mode = _read_cookie_theme_mode()
+
+    if is_explicit and session_mode is not None:
+        if preferences is not None and saved_mode != session_mode:
+            preferences.save(session_mode)
+        return session_mode
+    if saved_mode is not None:
+        _write_session_theme(saved_mode)
+        return saved_mode
+    if session_mode is not None:
+        return session_mode
+    if cookie_mode is not None:
+        _write_session_theme(cookie_mode)
+        return cookie_mode
+    return fallback
 
 
 def set_theme_mode(mode: str, *, preferences: ThemePreferences | None = None) -> str:
-    """Validate and persist theme mode through the configured preference store."""
-    normalized = str(mode or "system").strip().lower()
-    if normalized not in ALLOWED_THEME_MODES:
+    """Validate and persist theme mode across session state and optional preference store."""
+    normalized = _normalize_theme_choice(mode)
+    if normalized is None:
         raise ValueError(f"Invalid theme mode: {mode!r}. Expected one of {ALLOWED_THEME_MODES}.")
+    _write_session_theme(normalized, explicit=True)
     if preferences is not None:
         preferences.save(normalized)
-    else:
-        st.session_state["_platform_theme_mode"] = normalized
     return normalized
 
 
@@ -103,12 +158,12 @@ class BrandProfileClient:
 
         url = f"{self.portal_base_url}/api/v1/brand/active" if self.portal_base_url else "/api/v1/brand/active"
         try:
-            client_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(self.timeout_seconds)}
-            if self._transport is not None:
-                client_kwargs["transport"] = self._transport
-                if not self.portal_base_url:
-                    client_kwargs["base_url"] = "http://portal.local"
-            with httpx.Client(**client_kwargs) as client:
+            base_url = "" if self.portal_base_url or self._transport is None else "http://portal.local"
+            with create_sync_client(
+                base_url=base_url,
+                timeout=self.timeout_seconds,
+                transport=self._transport,
+            ) as client:
                 resp = client.get(url)
                 resp.raise_for_status()
                 payload = resp.json()
@@ -155,6 +210,14 @@ def _tokens_to_css_vars(tokens: Mapping[str, str]) -> str:
     for key in TOKEN_KEYS:
         css_name = "--" + key.replace("_", "-")
         lines.append(f"  {css_name}: {tokens[key]};")
+    lines.extend(
+        (
+            f"  --background-color: {tokens['paper']};",
+            f"  --secondary-background-color: {tokens['paper_deep']};",
+            f"  --text-color: {tokens['ink']};",
+            f"  --primary-color: {tokens['accent']};",
+        )
+    )
     return "\n".join(lines)
 
 
@@ -184,23 +247,23 @@ def build_theme_css(
 
     mode = theme_mode if theme_mode in ALLOWED_THEME_MODES else "system"
     if mode == "dark":
-        active_block = f":root {{\n{dark_vars}\n  color-scheme: dark;\n}}"
+        theme_blocks = f":root, :root[data-theme] {{\n{dark_vars}\n  color-scheme: dark;\n}}"
     elif mode == "light":
-        active_block = f":root {{\n{light_vars}\n  color-scheme: light;\n}}"
+        theme_blocks = f":root, :root[data-theme] {{\n{light_vars}\n  color-scheme: light;\n}}"
     else:
-        active_block = (
-            f":root {{\n{light_vars}\n  color-scheme: light;\n}}\n"
+        theme_blocks = (
+            f":root, :root[data-theme=\"system\"] {{\n{light_vars}\n  color-scheme: light;\n}}\n"
             f"@media (prefers-color-scheme: dark) {{\n"
-            f"  :root {{\n{dark_vars}\n  color-scheme: dark;\n  }}\n"
-            f"}}"
+            f"  :root, :root[data-theme=\"system\"] {{\n{dark_vars}\n  color-scheme: dark;\n  }}\n"
+            f"}}\n"
+            f":root[data-theme=\"light\"] {{\n{light_vars}\n  color-scheme: light;\n}}\n"
+            f":root[data-theme=\"dark\"] {{\n{dark_vars}\n  color-scheme: dark;\n}}"
         )
 
     return (
         "<style id=\"platform-ui-theme\">\n"
         f"{font_block}\n"
-        f"{active_block}\n"
-        f":root[data-theme=\"light\"] {{\n{light_vars}\n  color-scheme: light;\n}}\n"
-        f":root[data-theme=\"dark\"] {{\n{dark_vars}\n  color-scheme: dark;\n}}\n"
+        f"{theme_blocks}\n"
         ".stApp {\n"
         "  background-color: var(--paper);\n"
         "  color: var(--ink);\n"
@@ -208,7 +271,9 @@ def build_theme_css(
         "}\n"
         ".platform-card {\n"
         "  background: var(--paper-deep);\n"
-        "  border: 1px solid var(--border-control);\n"
+        "  border: 1px solid var(--ink-10);\n"
+        "  border-top: 2px solid var(--ink);\n"
+        "  border-radius: 0;\n"
         "  padding: 16px;\n"
         "}\n"
         f"{EDITORIAL_CSS_PATH.read_text(encoding='utf-8')}\n"
@@ -222,8 +287,9 @@ def inject_theme_css(
     theme_mode: str | None = None,
     theme_preferences: ThemePreferences | None = None,
     airgapped: bool | None = None,
+    app_stylesheet: Path | None = None,
 ) -> str:
-    """Inject Editorial CSS variables into the active Streamlit page."""
+    """Mount the validated brand theme and an optional bundled app stylesheet."""
     profile = normalize_brand_profile(brand_profile or DEFAULT_BRAND_PROFILE)
     resolved_mode = theme_mode or get_theme_mode(profile["default_theme_mode"], preferences=theme_preferences)
     css = build_theme_css(
@@ -231,8 +297,164 @@ def inject_theme_css(
         theme_mode=resolved_mode,
         airgapped=airgapped,
     )
-    st.html(css)
+    if app_stylesheet is not None:
+        css = f'{css}\n<style>{app_stylesheet.read_text(encoding="utf-8")}</style>'
+    # Streamlit's st.html sanitizer strips style tags in the pinned frontend.
+    # This Markdown contains only bundled CSS and normalized theme color tokens.
+    with st.container(key="platform_theme_styles"):
+        st.markdown(css, unsafe_allow_html=True)
     return css
+
+
+_PORTAL_ROOTS = (
+    '[data-testid="stDialog"]',
+    '[data-testid="stToast"]',
+    '[data-baseweb="popover"]',
+    '[data-baseweb="menu"]',
+    '[data-testid="stTooltipContent"]',
+)
+_CSS_RULE_RE = re.compile(r"([^{}@]+)\{([^{}]*)\}")
+
+# Maps Streamlit widget method names -> (CSS selector fragment, needs dialog scope, needs bg/fg tokens).
+WIDGET_CSS_TARGETS: dict[str, tuple[str, bool, bool]] = {
+    "button": ('[data-testid="stButton"]', True, True),
+    "download_button": ('[data-testid="stDownloadButton"]', True, True),
+    "link_button": ('[data-testid="stLinkButton"]', True, True),
+    "form_submit_button": ('[data-testid="stFormSubmitButton"]', True, True),
+    "text_input": ('[data-baseweb="input"]', True, True),
+    "text_area": ('[data-baseweb="textarea"]', True, True),
+    "number_input": ('[data-testid="stNumberInput"]', True, True),
+    "selectbox": ('[data-baseweb="select"]', True, True),
+    "multiselect": ('[data-baseweb="select"]', True, True),
+    "checkbox": ('[data-testid="stCheckbox"]', True, True),
+    "toggle": ('label[data-baseweb="checkbox"]', True, True),
+    "file_uploader": ('[data-testid="stFileUploaderDropzone"]', True, True),
+    "color_picker": ('[data-testid="stColorPicker"]', True, True),
+    "tabs": ('[data-baseweb="tab-list"]', True, False),
+    "expander": ('[data-testid="stExpander"]', True, True),
+    "dataframe": ('[data-testid="stDataFrame"]', True, False),
+    "dialog": ('[data-testid="stDialog"] [role="dialog"]', False, True),
+    "toast": ('[data-testid="stToast"]', False, True),
+    "popover": ('[data-baseweb="popover"]', False, True),
+    "form": ('[data-testid="stForm"]', True, True),
+    "info": ('[data-testid="stAlert"]', True, True),
+    "warning": ('[data-testid="stAlert"]', True, True),
+    "error": ('[data-testid="stAlert"]', True, True),
+    "success": ('[data-testid="stAlert"]', True, True),
+}
+
+_DISCOVERABLE_WIDGETS = frozenset(WIDGET_CSS_TARGETS) | frozenset(
+    {"radio", "slider", "select_slider", "date_input", "time_input", "data_editor", "segmented_control", "pills"}
+)
+
+
+def discover_streamlit_widgets(paths: Sequence[Path | str]) -> set[str]:
+    """Scan Python files/directories via AST and return all Streamlit widget methods called."""
+    found: set[str] = set()
+    py_files: list[Path] = []
+    for raw in paths:
+        p = Path(raw)
+        if p.is_file() and p.suffix == ".py":
+            py_files.append(p)
+        elif p.is_dir():
+            py_files.extend(f for f in p.rglob("*.py") if "__pycache__" not in f.parts)
+    for file_path in py_files:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in _DISCOVERABLE_WIDGETS:
+                    found.add(node.func.attr)
+    return found
+
+
+def audit_theme_css_wcag(
+    css: str,
+    *,
+    required_widgets: Sequence[str] | set[str] | None = None,
+) -> list[str]:
+    """Audit emitted CSS so React portals, root vars, and all active Streamlit widgets pass WCAG."""
+    stripped = re.sub(r"/\*.*?\*/", "", css or "", flags=re.S)
+    violations: list[str] = []
+    decl_by_selector: list[tuple[str, str]] = [
+        (sel.strip(), body.strip()) for sel, body in _CSS_RULE_RE.findall(stripped)
+    ]
+
+    for root_var in ("--background-color", "--secondary-background-color", "--text-color", "--primary-color"):
+        if f"{root_var}:" not in stripped:
+            violations.append(f"Root Streamlit theme variable missing: {root_var}")
+
+    for sel, _body in decl_by_selector:
+        # Reject ".stApp [data-testid='stDialog']" descendant rules; allow ":is(.stApp, [data-testid='stDialog'])".
+        for portal_root in _PORTAL_ROOTS:
+            if portal_root in sel and re.search(rf"\.stApp\s+{re.escape(portal_root)}", sel):
+                violations.append(f"Portal selector trapped inside .stApp: {sel}")
+
+    for portal_sel, label, fg_pat in (
+        ('[data-testid="stDialog"] [role="dialog"]', "stDialog surface", r"var\(--ink"),
+        ('[data-testid="stToast"]', "stToast surface", r"var\(--ink"),
+        ('[data-baseweb="popover"]', "BaseWeb popover surface", r"var\(--ink"),
+        ('[data-testid="stTooltipContent"]', "Tooltip surface", r"var\(--(?:paper|ink)"),
+    ):
+        bodies = [
+            body
+            for sel, body in decl_by_selector
+            if portal_sel in sel and not re.search(rf"\.stApp\s+{re.escape(portal_sel)}", sel)
+        ]
+        combined = "\n".join(bodies)
+        has_bg = bool(re.search(r"\bbackground(?:-color)?\s*:\s*var\(--(?:paper|ink)", combined))
+        has_fg = bool(re.search(rf"(?:^|[;\s])color\s*:\s*{fg_pat}", combined))
+        if not (has_bg and has_fg):
+            violations.append(f"{label} ({portal_sel}) must set explicit token background and foreground color.")
+
+    for control_sel in (
+        '[data-testid="stCaptionContainer"]',
+        '[data-testid="stMarkdownContainer"] a',
+    ):
+        covered = any(
+            control_sel in sel and ('[data-testid="stDialog"]' in sel or ".stApp" not in sel)
+            for sel, _body in decl_by_selector
+        )
+        if not covered:
+            violations.append(f"Control rule {control_sel} is not scoped to [data-testid=\"stDialog\"] portals.")
+
+    widgets_to_check = (
+        sorted(set(required_widgets))
+        if required_widgets is not None
+        else ["button", "download_button", "link_button", "form_submit_button", "text_area", "dialog", "toast"]
+    )
+    for widget in widgets_to_check:
+        spec = WIDGET_CSS_TARGETS.get(widget)
+        if spec is None:
+            violations.append(f"Unmapped Streamlit widget '{widget}' has no WCAG CSS rule mapping.")
+            continue
+        target_sel, needs_dialog_scope, needs_bg_fg = spec
+        matching = [
+            (sel, body)
+            for sel, body in decl_by_selector
+            if target_sel in sel
+            and not re.search(rf"\.stApp\s+{re.escape(target_sel)}", sel)
+            and (not needs_dialog_scope or '[data-testid="stDialog"]' in sel or ".stApp" not in sel)
+        ]
+        if not matching:
+            violations.append(f"Widget '{widget}' ({target_sel}) lacks explicit shared CSS coverage.")
+            continue
+        if needs_bg_fg:
+            combined = "\n".join(body for _sel, body in matching)
+            has_bg = bool(re.search(r"\bbackground(?:-color)?\s*:\s*var\(--", combined))
+            has_fg = bool(re.search(r"(?:^|[;\s])color\s*:\s*var\(--", combined))
+            if not (has_bg and has_fg):
+                violations.append(f"Widget '{widget}' ({target_sel}) lacks explicit background and foreground color tokens.")
+
+    return violations
+
+
+@st.cache_resource
+def get_cached_brand_client(
+    portal_base_url: str = "",
+    ttl_seconds: float = 30.0,
+) -> BrandProfileClient:
+    """Return a shared TTL-cached ``BrandProfileClient`` across Streamlit reruns."""
+    return BrandProfileClient(portal_base_url, ttl_seconds=ttl_seconds)
 
 
 __all__ = [
@@ -240,7 +462,11 @@ __all__ = [
     "BrandProfileClient",
     "DEFAULT_BRAND_PROFILE",
     "FONTS_CSS_PATH",
+    "WIDGET_CSS_TARGETS",
+    "audit_theme_css_wcag",
     "build_theme_css",
+    "discover_streamlit_widgets",
+    "get_cached_brand_client",
     "get_theme_mode",
     "inject_theme_css",
     "is_airgapped_mode",

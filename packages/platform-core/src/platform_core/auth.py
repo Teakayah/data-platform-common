@@ -11,7 +11,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 import jwt
@@ -306,6 +306,24 @@ def sanitize_return_to(return_to: str | None, default: str = "/") -> str:
     if not candidate.startswith("/") or candidate.startswith("//"):
         return default
     return candidate
+
+
+def safe_external_href(url: str | None) -> str | None:
+    """Allow safe relative paths (``/...``) or ``http(s)://`` URLs; return ``None`` otherwise."""
+    if not url or not isinstance(url, str):
+        return None
+    stripped = url.strip()
+    if not stripped or "\\" in stripped or any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+        return None
+    if stripped.startswith("/"):
+        return None if stripped.startswith("//") else stripped
+    try:
+        parsed = urlparse(stripped)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+        return stripped
+    return None
 
 
 def require_roles(*allowed_roles: str) -> Callable[..., AuthenticatedUser]:
@@ -907,5 +925,6 @@ __all__ = [
     "check_user_roles",
     "require_roles",
     "resolve_mock_persona",
+    "safe_external_href",
     "sanitize_return_to",
 ]

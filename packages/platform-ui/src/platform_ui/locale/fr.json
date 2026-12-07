@@ -1,4 +1,11 @@
 {
+  "notifications": {
+    "enable": "Activer les notifications Chrome",
+    "enabled": "Les notifications Chrome sont activées dans ce navigateur.",
+    "blocked": "Les notifications sont bloquées. Modifiez l’autorisation dans les paramètres du site de Chrome.",
+    "unsupported": "Les notifications sur le bureau exigent un navigateur compatible et une adresse HTTPS interne.",
+    "storage_unavailable": "Les notifications Chrome exigent l’accès au stockage local du site."
+  },
   "common": {
     "app_title": "Plateforme de données",
     "loading": "Chargement…",

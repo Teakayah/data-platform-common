@@ -49,7 +49,7 @@ DEFAULT_LIGHT_TOKENS: dict[str, str] = {
     "accent_wash": "#F3DFD9",
     "forest": "#3F5E3A",
     "forest_wash": "#E3E9DE",
-    "ochre": "#9A6D1C",
+    "ochre": "#785210",
     "ochre_wash": "#F0E5CC",
     "deepblue": "#2B4A6B",
     "deepblue_wash": "#DDE4EC",
@@ -164,6 +164,44 @@ def validate_palette_contrast(
     return all(c["passed"] for c in checks), checks
 
 
+def validate_extended_contrast(
+    light_tokens: Mapping[str, str] = DEFAULT_LIGHT_TOKENS,
+    dark_tokens: Mapping[str, str] = DEFAULT_DARK_TOKENS,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Verify WCAG 2.1 AA (4.5:1) across button, badge, and card/table foreground/background token pairs."""
+    pairs = (
+        ("paper", "ink"),
+        ("paper", "ink_90"),
+        ("paper", "accent"),
+        ("paper", "accent_ink"),
+        ("forest", "forest_wash"),
+        ("ochre", "ochre_wash"),
+        ("deepblue", "deepblue_wash"),
+        ("accent_ink", "accent_wash"),
+        ("ink_90", "paper"),
+        ("ink_90", "paper_deep"),
+        ("ink_60", "paper"),
+        ("ink_60", "paper_deep"),
+    )
+    checks: list[dict[str, Any]] = []
+    for mode, tokens in (("light", light_tokens), ("dark", dark_tokens)):
+        for fg_key, bg_key in pairs:
+            fg, bg = tokens[fg_key], tokens[bg_key]
+            ratio = contrast_ratio(fg, bg)
+            checks.append(
+                {
+                    "mode": mode,
+                    "pair": f"{fg_key} on {bg_key}",
+                    "fg": fg,
+                    "bg": bg,
+                    "ratio": ratio,
+                    "required": 4.5,
+                    "passed": ratio >= 4.5,
+                }
+            )
+    return all(c["passed"] for c in checks), checks
+
+
 def validate_logo_bytes(
     data: bytes,
     *,
@@ -221,6 +259,7 @@ __all__ = [
     "normalize_tokens",
     "relative_luminance",
     "sanitize_logo_url",
+    "validate_extended_contrast",
     "validate_logo_bytes",
     "validate_palette_contrast",
 ]

@@ -20,6 +20,7 @@ from platform_core.auth import (
     check_user_roles,
     require_roles,
     resolve_mock_persona,
+    safe_external_href,
     sanitize_return_to,
 )
 from platform_core.config import (
@@ -108,6 +109,7 @@ __all__ = [
     "require_roles",
     "require_target_environment",
     "resolve_mock_persona",
+    "safe_external_href",
     "sanitize_audit_details",
     "sanitize_return_to",
     "utc_now_iso",

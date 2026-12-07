@@ -171,6 +171,23 @@ def format_number_locale(
     return formatted
 
 
+def format_percent_locale(
+    value: int | float,
+    *,
+    locale: str = DEFAULT_LOCALE,
+    decimals: int = 1,
+) -> str:
+    """Format a percentage value cleanly in ``en-CA`` or ``fr-CA``."""
+    num = format_number_locale(float(value), locale=locale, decimals=decimals)
+    return f"{num} %" if locale == "fr" else f"{num}%"
+
+
+def format_table_title(full_name: str) -> str:
+    """Convert a dotted identifier (e.g. ``catalog.schema.table_name``) into a readable title."""
+    short = (full_name or "").rsplit(".", 1)[-1].replace("_", " ").strip()
+    return short.capitalize() if short else full_name
+
+
 __all__ = [
     "DEFAULT_LOCALE",
     "DEFAULT_LOCALE_DIR",
@@ -179,5 +196,7 @@ __all__ = [
     "assert_locale_parity",
     "format_date_locale",
     "format_number_locale",
+    "format_percent_locale",
+    "format_table_title",
     "t",
 ]

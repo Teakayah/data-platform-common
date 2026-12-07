@@ -1,4 +1,11 @@
 {
+  "notifications": {
+    "enable": "Enable Chrome notifications",
+    "enabled": "Chrome notifications enabled on this browser.",
+    "blocked": "Notifications are blocked. Change the permission in Chrome site settings.",
+    "unsupported": "Desktop notifications require a supported browser and an internal HTTPS URL.",
+    "storage_unavailable": "Chrome notifications require access to browser site storage."
+  },
   "common": {
     "app_title": "Data Platform",
     "loading": "Loading…",
