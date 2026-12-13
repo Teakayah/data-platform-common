@@ -187,11 +187,31 @@ def test_header_observer_js_guard_and_streamlit_apptest() -> None:
 
 
 def test_icons_components_and_enhanced_chrome() -> None:
-    from platform_ui.chrome import build_header_observer_js
-    from platform_ui.icons import FAVICON_PATH, MATERIAL_ICONS, build_wordmark_svg, inline_icon_svg, material_icon
+    from pathlib import Path
+    from platform_ui.chrome import LOGO_MARK_SVG, MS_LOGO_SVG, build_header_observer_js
+    from platform_ui.icons import (
+        FAVICON_PATH,
+        LOGO_MARK_PATH,
+        MATERIAL_ICONS,
+        build_wordmark_svg,
+        get_favicon_data_uri,
+        inline_icon_svg,
+        material_icon,
+    )
     from platform_ui.theme import get_cached_brand_client
 
     assert FAVICON_PATH.exists()
+    assert LOGO_MARK_PATH.exists()
+    assert get_favicon_data_uri().startswith("data:image/png;base64,")
+    assert LOGO_MARK_SVG.startswith("<img ")
+    assert "data:image/svg+xml;base64," in LOGO_MARK_SVG
+    assert "<svg" not in LOGO_MARK_SVG
+    assert MS_LOGO_SVG.startswith("<img ") and 'aria-hidden="true"' in MS_LOGO_SVG
+    assert "data:image/svg+xml;base64," in MS_LOGO_SVG and "<svg" not in MS_LOGO_SVG
+
+    pyproject = (Path(__file__).resolve().parents[1] / "packages" / "platform-ui" / "pyproject.toml").read_text(encoding="utf-8")
+    assert "assets/*.png" in pyproject and "assets/*.svg" in pyproject
+
     expected_icons = {
         "search", "book", "db", "table", "check", "clock", "user", "arrow", "chev",
         "filter", "tag", "lock", "link", "pin", "compass", "shield", "activity",
@@ -199,12 +219,16 @@ def test_icons_components_and_enhanced_chrome() -> None:
     }
     for name in expected_icons:
         svg = inline_icon_svg(name, size=14)
-        assert svg.startswith("<svg ")
+        assert not svg.startswith("<svg")
+        assert "<span " in svg
+        assert "data:image/svg+xml;base64," in svg
         assert 'aria-hidden="true"' in svg
         assert material_icon(name) == MATERIAL_ICONS[name]
 
     assert inline_icon_svg("unknown_icon") == ""
     wordmark = build_wordmark_svg('Acme <Org> & "Co"')
+    assert "<svg" not in wordmark
+    assert "data:image/svg+xml;base64," in wordmark
     assert "&lt;Org&gt;" in wordmark
     assert "<script" not in wordmark
 
@@ -215,6 +239,8 @@ def test_icons_components_and_enhanced_chrome() -> None:
     js = build_header_observer_js("light", locale="fr", page_title='Accueil — "Portal"')
     assert 'setAttribute("lang", "fr")' in js
     assert "parentDoc.title" in js
+    assert "window.__platformExpectedTitle" in js
+    assert "parentDoc.title !== window.__platformExpectedTitle" in js
     assert "window.__platformSearchKeydown" in js
     assert "metaKey" in js and "ctrlKey" in js
 
@@ -397,11 +423,12 @@ def test_ported_portal_formatters_and_url_helpers() -> None:
 
     assert append_theme_query_param("https://dd.example.com/?table=x", "light") == "https://dd.example.com/?table=x&theme=light"
     assert append_theme_query_param("https://dd.example.com/?theme=dark", "light") == "https://dd.example.com/?theme=dark"
-    assert append_theme_query_param("https://dd.example.com/", "system") == "https://dd.example.com/"
+    assert append_theme_query_param("https://dd.example.com/", "system") == "https://dd.example.com/?theme=system"
     assert append_theme_query_param(None, "dark") is None
 
     default_hero = build_brand_hero_mark_html(None, title="Acme <Portal>", locale="en")
-    assert "<svg" in default_hero and "Acme &lt;Portal&gt;" in default_hero
+    assert "<svg" not in default_hero
+    assert "data:image/svg+xml;base64," in default_hero and "Acme &lt;Portal&gt;" in default_hero
     custom_hero = build_brand_hero_mark_html(
         {"logo_url": "https://cdn.example.com/logo.png", "logo_alt_fr": "Logo FR"},
         title="Acme",
@@ -623,3 +650,100 @@ def test_toggle_and_checkbox_contrast_rules() -> None:
     )
     violations = audit_theme_css_wcag(stripped_toggle, required_widgets=["toggle"])
     assert any("toggle" in v for v in violations)
+
+
+def test_consistent_brand_titles_and_cross_app_theme_following(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import streamlit as st
+    from platform_ui.chrome import build_header_observer_js, format_brand_title
+    from platform_ui.theme import DEFAULT_BRAND_PROFILE, build_theme_css, get_theme_mode, set_theme_mode
+
+    assert format_brand_title("Data Portal", {"company_name": "Data Platform"}) == "Data Portal"
+    assert format_brand_title("Data Portal", {"company_name": "Acme Corp"}) == "Acme Corp · Data Portal"
+    assert format_brand_title("Data Portal", {"company_name": "Acme Data Portal"}) == "Acme Data Portal"
+    assert format_brand_title("Data Dictionary", None) == "Data Dictionary"
+
+    css = build_theme_css(DEFAULT_BRAND_PROFILE, theme_mode="system", airgapped=True)
+    assert len(css.encode("utf-8")) <= 30_000
+    assert "font:500 22px/1.1 var(--font-display);letter-spacing:-.01em" in css
+
+    guarded_js = build_header_observer_js("light", persist_cookie=False)
+    assert "platform_theme_mode=" not in guarded_js
+    persisted_js = build_header_observer_js("light", persist_cookie=True)
+    assert "platform_theme_mode=light" in persisted_js
+
+    fake_session: dict[str, object] = {}
+    fake_qp: dict[str, str] = {"theme": "light"}
+    fake_cookies: dict[str, str] = {"platform_theme_mode": "dark"}
+
+    class _MemPrefs:
+        def __init__(self, saved: str | None) -> None:
+            self.saved = saved
+
+        def load(self) -> str | None:
+            return self.saved
+
+        def save(self, mode: str) -> None:
+            self.saved = mode
+
+    monkeypatch.setattr(st, "session_state", fake_session)
+    monkeypatch.setattr(st, "query_params", fake_qp)
+    monkeypatch.setattr(st, "context", SimpleNamespace(cookies=fake_cookies), raising=False)
+
+    prefs = _MemPrefs("dark")
+    # The stored choice wins even when a follow-up render has no preference store.
+    assert get_theme_mode("system", preferences=prefs) == "dark"
+    assert get_theme_mode("system") == "dark"
+    assert prefs.saved == "dark"
+
+    # 2. Explicit click after ?theme= updates query param cleanly instead of snapping back
+    assert set_theme_mode("dark", preferences=prefs) == "dark"
+    assert fake_qp["theme"] == "dark"
+    assert get_theme_mode("system", preferences=prefs) == "dark"
+
+    # A stale browser cookie never overwrites a choice saved in another app.
+    fake_session.clear()
+    fake_qp.clear()
+    prefs2 = _MemPrefs("dark")
+    fake_cookies["platform_theme_mode"] = "light"
+    assert get_theme_mode("system", preferences=prefs2) == "dark"
+    assert prefs2.saved == "dark"
+
+    # 4. Saved DB preference with no browser cookie flags cookie sync for companion apps
+    fake_session.clear()
+    fake_qp.clear()
+    fake_cookies.clear()
+    prefs3 = _MemPrefs("dark")
+    assert get_theme_mode("system", preferences=prefs3) == "dark"
+    assert fake_session.get("_platform_theme_sync_cookie") is True
+
+
+def test_shared_theme_preference_is_current_across_sessions_and_scoped_to_the_account(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import streamlit as st
+    from platform_core.preferences import SharedThemePreferences
+    from platform_core.redis_client import InMemoryRedisClient
+    from platform_ui.theme import get_theme_mode, set_theme_mode
+
+    redis = InMemoryRedisClient()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    first = SharedThemePreferences(redis, tenant_id="demo-tenant", principal_id="mock-oid-admin", demo=True)
+    second = SharedThemePreferences(redis, tenant_id="", principal_id="mock-oid-admin", demo=True)
+    other_user = SharedThemePreferences(redis, tenant_id="", principal_id="mock-oid-finance", demo=True)
+    other_tenant = SharedThemePreferences(redis, tenant_id="tenant-b", principal_id="mock-oid-admin")
+    first_session = {}
+    monkeypatch.setattr(st, "session_state", first_session)
+    monkeypatch.setattr(st, "query_params", {"theme": "light"})
+    monkeypatch.setattr(st, "context", SimpleNamespace(cookies={"platform_theme_mode": "light"}))
+
+    set_theme_mode("dark", preferences=first)
+    monkeypatch.setattr(st, "session_state", {})
+    assert get_theme_mode(preferences=second) == "dark"
+    set_theme_mode("system", preferences=second)
+
+    monkeypatch.setattr(st, "session_state", first_session)
+    assert get_theme_mode(preferences=first) == "system"
+    assert other_user.load() is None
+    assert other_tenant.load() is None

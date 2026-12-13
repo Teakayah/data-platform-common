@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import uuid
-from typing import Any, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping
 
 from fastapi import Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -209,6 +209,43 @@ class IdempotencyGuard:
         if not self.redis.compare_and_set(key, reservation, completed, ttl_seconds=self.ttl_seconds):
             raise HTTPException(status_code=409, detail="Idempotency reservation expired before the response was saved.")
         return response
+
+    async def execute_async(
+        self,
+        operation: Callable[[], Awaitable[tuple[int, Any]]],
+        *,
+        actor: str,
+        action: str,
+        idempotency_key: str | None,
+        payload: Any,
+        release_on_error: bool = True,
+    ) -> dict[str, Any]:
+        """Async counterpart to ``execute`` with atomic NX reservation and CAS completion."""
+        if not idempotency_key:
+            code, body = await operation()
+            return {"status_code": int(code), "body": body, "replayed": False}
+
+        key = self._redis_key(actor, action, idempotency_key)
+        payload_hash = self.compute_payload_hash(payload)
+        reservation = json.dumps({"payload_hash": payload_hash, "pending": uuid.uuid4().hex})
+        if not self.redis.set(key, reservation, nx=True, ex=self.ttl_seconds):
+            cached = self.check(actor=actor, action=action, idempotency_key=idempotency_key, payload=payload)
+            if cached is None:
+                raise HTTPException(status_code=409, detail="Idempotency reservation changed. Retry the request.")
+            return {**cached, "replayed": True}
+
+        try:
+            code, body = await operation()
+        except Exception:
+            if release_on_error:
+                self.redis.execute_if_value(key, reservation, lambda pipe: pipe.delete(key))
+            raise
+
+        response = {"status_code": int(code), "body": body}
+        completed = json.dumps({"payload_hash": payload_hash, **response}, default=str)
+        if not self.redis.compare_and_set(key, reservation, completed, ttl_seconds=self.ttl_seconds):
+            raise HTTPException(status_code=409, detail="Idempotency reservation expired before the response was saved.")
+        return {**response, "replayed": False}
 
     def check(
         self,

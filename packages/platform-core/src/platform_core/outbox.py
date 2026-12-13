@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 from platform_core.redis_client import RedisClient, RedisPipelineProtocol
 
@@ -25,9 +25,46 @@ class WriteGuardExpired(RuntimeError):
     """The Redis lease changed before the guarded write could commit."""
 
 
+_T = TypeVar("_T")
+
+
 def utc_now_iso() -> str:
     """Return an ISO-8601 UTC timestamp with microsecond precision."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def parse_utc_iso(value: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string (supporting trailing ``Z``) as UTC."""
+    if not value:
+        return None
+    normalized = value.strip()
+    if not normalized:
+        return None
+    if normalized.endswith("Z"):
+        normalized = f"{normalized[:-1]}+00:00"
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def run_with_snapshot_reload(
+    fn: Callable[[], _T],
+    reload_snapshot: Callable[[], bool],
+    *,
+    on_exhausted: Callable[[], Any] | None = None,
+) -> _T:
+    """Execute ``fn()``, reloading a stale snapshot once on ``SnapshotOutOfDate``."""
+    for attempt in range(2):
+        try:
+            return fn()
+        except SnapshotOutOfDate:
+            if attempt == 0 and reload_snapshot():
+                continue
+            if on_exhausted is not None:
+                return on_exhausted()
+            raise
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _validate_ident(name: str) -> str:

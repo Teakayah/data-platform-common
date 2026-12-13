@@ -794,3 +794,102 @@ def test_safe_external_href_validation() -> None:
     assert safe_external_href("/path\tsegment") is None
     assert safe_external_href("https://[invalid") is None
     assert safe_external_href("https://example.org\\bad") is None
+
+
+def test_resolve_entra_groups_inline_overage_and_flush() -> None:
+    from platform_core.auth import entra_groups_cache_key, flush_entra_groups_cache
+
+    calls = {"obo": 0, "graph": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/oauth2/v2.0/token"):
+            calls["obo"] += 1
+            return httpx.Response(200, json={"access_token": "graph-obo-tok"})
+        if "transitiveMemberOf" in str(request.url):
+            calls["graph"] += 1
+            if "fail-oid" in request.headers.get("Authorization", ""):
+                return httpx.Response(500, json={"error": "boom"})
+            return httpx.Response(200, json={"value": [{"id": "grp-1"}, {"id": "grp-2"}]})
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        redis_client = InMemoryRedisClient()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            validator = EntraJWTValidator(
+                tenant_id="tenant-g",
+                allowed_audiences=("api://test",),
+                client_id="cid",
+                client_secret="csec",
+                http_client=http_client,
+            )
+
+            # 1. Inline groups short-circuit without calling OBO/Graph
+            assert await validator.resolve_entra_groups(
+                {"groups": ["b", "a", "b"]},
+                "tok-inline",
+                oid="oid-1",
+                redis_client=redis_client,
+            ) == ["a", "b"]
+            assert calls["obo"] == 0 and calls["graph"] == 0
+
+            # 2. No inline and no overage -> []
+            assert await validator.resolve_entra_groups(
+                {"sub": "oid-1"},
+                "tok-none",
+                oid="oid-1",
+                redis_client=redis_client,
+            ) == []
+
+            # 3. Overage -> exchanges OBO, calls Graph once, caches in Redis
+            overage_claims = {"_claim_names": {"groups": "src1"}}
+            assert await validator.resolve_entra_groups(
+                overage_claims,
+                "tok-overage",
+                oid="oid-overage",
+                redis_client=redis_client,
+            ) == ["grp-1", "grp-2"]
+            assert calls["obo"] == 1 and calls["graph"] == 1
+
+            # 4. Cache hit avoids repeating OBO/Graph
+            assert await validator.resolve_entra_groups(
+                overage_claims,
+                "tok-overage",
+                oid="oid-overage",
+                redis_client=redis_client,
+            ) == ["grp-1", "grp-2"]
+            assert calls["obo"] == 1 and calls["graph"] == 1
+
+            # 5. Single-OID flush deletes cached entry and forces fresh Graph call
+            assert flush_entra_groups_cache(redis_client, "tenant-g", oid="oid-overage") == 1
+            assert await validator.resolve_entra_groups(
+                overage_claims,
+                "tok-overage",
+                oid="oid-overage",
+                redis_client=redis_client,
+            ) == ["grp-1", "grp-2"]
+            assert calls["obo"] == 2 and calls["graph"] == 2
+
+            # 6. Global flush bumps epoch (versioned cache key)
+            old_key = entra_groups_cache_key(redis_client, "tenant-g", "oid-overage")
+            epoch = flush_entra_groups_cache(redis_client, "tenant-g")
+            assert epoch == 1
+            new_key = entra_groups_cache_key(redis_client, "tenant-g", "oid-overage")
+            assert new_key != old_key
+            assert await validator.resolve_entra_groups(
+                overage_claims,
+                "tok-overage",
+                oid="oid-overage",
+                redis_client=redis_client,
+            ) == ["grp-1", "grp-2"]
+            assert calls["obo"] == 3 and calls["graph"] == 3
+
+            # 7. Fail-closed on OBO/Graph error -> []
+            validator.client_secret = ""
+            assert await validator.resolve_entra_groups(
+                overage_claims,
+                "tok-fail",
+                oid="oid-fail",
+                redis_client=redis_client,
+            ) == []
+
+    asyncio.run(_run())

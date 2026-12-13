@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 
 from platform_core.admin import (
@@ -311,3 +311,204 @@ def test_idempotency_guard_execute_cas_and_audit_filtering(
     assert len(audit_store.list_events(correlation_id="c1")) == 1
     assert len(audit_store.list_events(actor="b@example.com")) == 1
     assert len(audit_store.list_events(action="act2")) == 1
+
+
+def test_register_platform_middleware_brand_assets_and_theme_cookie(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from platform_core import (
+        register_brand_asset_routes,
+        register_platform_middleware,
+        set_theme_cookie,
+    )
+
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    app = FastAPI()
+    register_platform_middleware(
+        app,
+        allowed_origins=("http://localhost:8501",),
+        referrer_policy="strict-origin-when-cross-origin",
+        permissions_policy="geolocation=()",
+    )
+    missing_icon = tmp_path / "missing.png"
+    register_brand_asset_routes(app, favicon_path=missing_icon, logo_svg="<svg />")
+
+    @app.get("/set-theme")
+    def set_theme_endpoint(mode: str, response: Response) -> dict[str, str]:
+        set_theme_cookie(response, mode)
+        return {"mode": mode}
+
+    client = TestClient(app)
+    fav = client.get("/favicon.ico")
+    assert fav.status_code == 200
+    assert "image/svg+xml" in fav.headers["content-type"]
+    assert fav.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+    assert fav.headers["Permissions-Policy"] == "geolocation=()"
+
+    svg = client.get("/logo-mark.svg")
+    assert svg.status_code == 200
+    assert svg.text == "<svg />"
+
+    themed = client.get("/set-theme", params={"mode": "dark"})
+    assert themed.status_code == 200
+    assert "platform_theme_mode=dark" in themed.headers.get("set-cookie", "")
+
+    invalid = client.get("/set-theme", params={"mode": "bogus"})
+    assert invalid.status_code == 200
+    assert "platform_theme_mode" not in invalid.headers.get("set-cookie", "")
+
+
+def test_resolve_correlation_and_allow_credentials_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    from platform_core import (
+        register_platform_middleware,
+        resolve_correlation_id,
+        resolve_request_correlation_id,
+    )
+
+    assert resolve_correlation_id("trace_abc-1.2") == "trace_abc-1.2"
+    generated = resolve_correlation_id("bad\nheader")
+    assert generated != "bad\nheader" and len(generated) == 36
+
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    app = FastAPI()
+    register_platform_middleware(
+        app,
+        allowed_origins=("http://localhost:8501",),
+        allow_credentials=False,
+    )
+
+    @app.get("/cid")
+    def cid_endpoint(request: Request, response: Response) -> dict[str, str]:
+        return {"cid": resolve_request_correlation_id(request, response)}
+
+    client = TestClient(app)
+    cors_resp = client.options(
+        "/cid",
+        headers={"Origin": "http://localhost:8501", "Access-Control-Request-Method": "GET"},
+    )
+    assert cors_resp.status_code == 200
+    assert cors_resp.headers["access-control-allow-origin"] == "http://localhost:8501"
+    assert "access-control-allow-credentials" not in cors_resp.headers
+    assert cors_resp.headers["Cache-Control"] == "no-store"
+    assert "Content-Security-Policy" in cors_resp.headers
+    assert "X-Correlation-ID" in cors_resp.headers
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    rejected = client.options(
+        "/cid",
+        headers={"Origin": "https://other.example.test", "Access-Control-Request-Method": "GET"},
+    )
+    assert rejected.status_code == 400
+    assert "Access-Control-Allow-Origin" not in rejected.headers
+    assert "Strict-Transport-Security" in rejected.headers
+    assert "X-Correlation-ID" in rejected.headers
+
+    resp = client.get("/cid", headers={"X-Correlation-ID": "cid-helper-1"})
+    assert resp.status_code == 200
+    assert resp.json()["cid"] == "cid-helper-1"
+    assert resp.headers["X-Correlation-ID"] == "cid-helper-1"
+
+
+@pytest.mark.anyio
+async def test_idempotency_guard_execute_async() -> None:
+    redis_client = InMemoryRedisClient()
+    guard = IdempotencyGuard(redis_client)
+    calls = {"n": 0, "fail": True}
+
+    async def op() -> tuple[int, dict[str, int]]:
+        calls["n"] += 1
+        return 202, {"job": calls["n"]}
+
+    direct = await guard.execute_async(
+        op, actor="alice", action="export", idempotency_key=None, payload={"a": 1}
+    )
+    assert direct == {"status_code": 202, "body": {"job": 1}, "replayed": False}
+
+    first = await guard.execute_async(
+        op, actor="alice", action="export", idempotency_key="k-async-1", payload={"a": 1}
+    )
+    assert first == {"status_code": 202, "body": {"job": 2}, "replayed": False}
+
+    replay = await guard.execute_async(
+        op, actor="alice", action="export", idempotency_key="k-async-1", payload={"a": 1}
+    )
+    assert replay == {"status_code": 202, "body": {"job": 2}, "replayed": True}
+    assert calls["n"] == 2
+
+    with pytest.raises(HTTPException) as exc_mismatch:
+        await guard.execute_async(
+            op, actor="alice", action="export", idempotency_key="k-async-1", payload={"a": 9}
+        )
+    assert exc_mismatch.value.status_code == 409
+
+    async def flaky_op() -> tuple[int, dict[str, int]]:
+        if calls["fail"]:
+            calls["fail"] = False
+            raise RuntimeError("transient error")
+        return 200, {"ok": 1}
+
+    with pytest.raises(RuntimeError, match="transient error"):
+        await guard.execute_async(
+            flaky_op, actor="alice", action="export", idempotency_key="k-retry", payload={"a": 2}
+        )
+
+    recovered = await guard.execute_async(
+        flaky_op, actor="alice", action="export", idempotency_key="k-retry", payload={"a": 2}
+    )
+    assert recovered == {"status_code": 200, "body": {"ok": 1}, "replayed": False}
+
+
+@pytest.mark.anyio
+async def test_async_idempotency_cleanup_preserves_a_replacement_reservation(monkeypatch) -> None:
+    redis_client = InMemoryRedisClient()
+    guard = IdempotencyGuard(redis_client)
+    atomic = redis_client.execute_if_value
+    key = guard._redis_key("alice", "export", "retry")
+
+    def replace_reservation_before_cleanup(owned_key, expected, queue):
+        assert owned_key == key
+        redis_client.delete(key)
+        assert redis_client.set(key, "replacement", nx=True, ex=60)
+        return atomic(owned_key, expected, queue)
+
+    monkeypatch.setattr(redis_client, "execute_if_value", replace_reservation_before_cleanup)
+
+    async def fail():
+        raise RuntimeError("mutation failed")
+
+    with pytest.raises(RuntimeError, match="mutation failed"):
+        await guard.execute_async(fail, actor="alice", action="export", idempotency_key="retry", payload={})
+
+    assert redis_client.get(key) == "replacement"
+
+
+def test_parse_utc_iso_and_run_with_snapshot_reload() -> None:
+    from platform_core import parse_utc_iso, run_with_snapshot_reload
+    from platform_core.outbox import SnapshotOutOfDate
+
+    assert parse_utc_iso(None) is None
+    assert parse_utc_iso("   ") is None
+    dt_z = parse_utc_iso("2026-12-01T10:15:30Z")
+    assert dt_z is not None and dt_z.hour == 10 and dt_z.tzinfo is not None
+
+    attempts = {"n": 0, "reloaded": False}
+
+    def flaky_read() -> str:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise SnapshotOutOfDate("stale")
+        return "fresh"
+
+    def reload_ok() -> bool:
+        attempts["reloaded"] = True
+        return True
+
+    assert run_with_snapshot_reload(flaky_read, reload_ok) == "fresh"
+    assert attempts == {"n": 2, "reloaded": True}
+
+    def always_stale() -> str:
+        raise SnapshotOutOfDate("still stale")
+
+    assert run_with_snapshot_reload(always_stale, lambda: False, on_exhausted=lambda: "fallback") == "fallback"
+    with pytest.raises(SnapshotOutOfDate):
+        run_with_snapshot_reload(always_stale, lambda: False)

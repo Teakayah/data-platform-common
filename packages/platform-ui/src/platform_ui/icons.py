@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import html as _html
+from functools import lru_cache
 from pathlib import Path
 
 FAVICON_PATH = Path(__file__).resolve().parent / "assets" / "favicon.png"
+LOGO_MARK_PATH = Path(__file__).resolve().parent / "assets" / "logo-mark.svg"
+
+LOGO_MARK_RAW_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect x="4.5" y="6.5" width="55" height="51" rx="1" fill="#FAF7F0" stroke="#14110C" stroke-width="1.5"/>
+  <line x1="4.5" y1="19" x2="59.5" y2="19" stroke="#14110C" stroke-width="1.25"/>
+  <circle cx="11" cy="12.75" r="2.5" fill="#B8362A"/>
+  <line x1="10" y1="28" x2="54" y2="28" stroke="#C9C2B4" stroke-width="1.25"/>
+  <line x1="10" y1="36" x2="54" y2="36" stroke="#C9C2B4" stroke-width="1.25"/>
+  <line x1="10" y1="44" x2="40" y2="44" stroke="#C9C2B4" stroke-width="1.25"/>
+</svg>"""
 
 # Stroke-based 24x24 inline SVG bodies matching the React Portal Icon component.
 _SVG_PATHS: dict[str, str] = {
@@ -102,19 +114,41 @@ MATERIAL_ICONS: dict[str, str] = {
 }
 
 
+def svg_to_data_uri(svg: str) -> str:
+    """Encode an SVG string as a base64 ``data:image/svg+xml`` URI safe for ``<img>`` and CSS ``mask``."""
+    encoded = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    return f"data:image/svg+xml;base64,{encoded}"
+
+
+@lru_cache(maxsize=1)
+def get_favicon_data_uri() -> str:
+    """Return a base64 ``data:`` URI for the bundled platform favicon (PNG with SVG fallback)."""
+    if FAVICON_PATH.exists():
+        encoded = base64.b64encode(FAVICON_PATH.read_bytes()).decode("ascii")
+        return f"data:image/png;base64,{encoded}"
+    return svg_to_data_uri(LOGO_MARK_RAW_SVG)
+
+
 def inline_icon_svg(name: str, *, size: int = 16, color: str = "currentColor") -> str:
-    """Return a decorative inline SVG icon matching the editorial stroke icon set."""
+    """Return a DOMPurify-safe decorative editorial stroke icon using CSS ``mask`` + base64 SVG."""
     body = _SVG_PATHS.get(name)
     if not body:
         return ""
     safe_size = max(8, min(int(size), 64))
     safe_color = _html.escape(color or "currentColor", quote=True)
-    return (
-        f'<svg width="{safe_size}" height="{safe_size}" viewBox="0 0 24 24" fill="none" '
-        f'stroke="{safe_color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" '
-        f'aria-hidden="true" focusable="false" class="platform-icon platform-icon-{_html.escape(name, quote=True)}">'
-        f"{body}</svg>"
+    safe_name = _html.escape(name, quote=True)
+    data_uri = svg_to_data_uri(
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{safe_size}" height="{safe_size}" '
+        'viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.5" '
+        f'stroke-linecap="round" stroke-linejoin="round">{body}</svg>'
     )
+    style = (
+        f"display:inline-block;width:{safe_size}px;height:{safe_size}px;flex:0 0 auto;"
+        f"background-color:{safe_color};"
+        f"-webkit-mask:url('{data_uri}') no-repeat center/contain;"
+        f"mask:url('{data_uri}') no-repeat center/contain;"
+    )
+    return f'<span aria-hidden="true" class="platform-icon platform-icon-{safe_name}" style="{style}"></span>'
 
 
 def material_icon(name: str) -> str | None:
@@ -123,31 +157,30 @@ def material_icon(name: str) -> str | None:
 
 
 def build_wordmark_svg(title: str = "Data Portal") -> str:
-    """Return an editorial theme-aware SVG wordmark (framed card mark + Fraunces title + § accent)."""
+    """Return a DOMPurify-safe editorial brand wordmark (base64 logo image + Fraunces title + § accent)."""
     clean_title = (title or "Data Portal").strip() or "Data Portal"
-    width = max(300, min(560, 125 + len(clean_title) * 18))
+    logo_uri = svg_to_data_uri(LOGO_MARK_RAW_SVG)
+    safe_title = _html.escape(clean_title, quote=True)
     return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 76" fill="none" '
-        f'class="platform-wordmark-svg" role="img" aria-label="{_html.escape(clean_title, quote=True)}">'
-        '<g transform="translate(4,12)">'
-        '<rect x="0.5" y="0.5" width="51" height="51" rx="1" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>'
-        '<line x1="0.5" y1="13" x2="51.5" y2="13" stroke="var(--ink)" stroke-width="1"/>'
-        '<circle cx="7" cy="6.5" r="2.2" fill="var(--accent)"/>'
-        '<line x1="6" y1="22" x2="46" y2="22" stroke="var(--ink-20)" stroke-width="1"/>'
-        '<line x1="6" y1="30" x2="46" y2="30" stroke="var(--ink-20)" stroke-width="1"/>'
-        '<line x1="6" y1="38" x2="36" y2="38" stroke="var(--ink-20)" stroke-width="1"/>'
-        "</g>"
-        '<text x="72" y="46" font-family="var(--font-display)" font-size="32" font-weight="500" '
-        'fill="var(--ink)" letter-spacing="-0.5">'
-        f'{_html.escape(clean_title)}<tspan fill="var(--accent)" dx="10">§</tspan></text>'
-        "</svg>"
+        f'<div class="platform-wordmark" role="img" aria-label="{safe_title}" '
+        'style="display:inline-flex;align-items:center;gap:.65rem;margin-bottom:1rem;">'
+        f'<img class="platform-default-logo" src="{logo_uri}" width="44" height="44" alt="" '
+        'aria-hidden="true" style="width:44px;height:44px;display:block;flex:0 0 auto;" />'
+        '<span style="font:500 clamp(1.45rem,2.4vw,1.9rem)/1.1 var(--font-display);'
+        'color:var(--ink);letter-spacing:-.02em;">'
+        f'{_html.escape(clean_title)}<span style="color:var(--accent);margin-left:.35rem;">§</span></span>'
+        "</div>"
     )
 
 
 __all__ = [
     "FAVICON_PATH",
+    "LOGO_MARK_PATH",
+    "LOGO_MARK_RAW_SVG",
     "MATERIAL_ICONS",
     "build_wordmark_svg",
+    "get_favicon_data_uri",
     "inline_icon_svg",
     "material_icon",
+    "svg_to_data_uri",
 ]

@@ -7,7 +7,7 @@ import concurrent.futures
 from typing import Any, Callable, Collection, Coroutine, Mapping, TypeVar
 
 import streamlit as st
-from platform_core.outbox import SnapshotOutOfDate
+from platform_core.outbox import run_with_snapshot_reload
 from platform_core.preferences import ThemePreferenceStore
 
 _T = TypeVar("_T")
@@ -95,14 +95,19 @@ class ResilientThemePreferences:
 
     def load(self) -> str | None:
         rt = self._runtime_getter()
-        for _ in range(2):
-            try:
-                return self._store().load()
-            except SnapshotOutOfDate:
-                snapshot_path = getattr(rt, "snapshot_path", None)
-                if snapshot_path is not None and snapshot_path.exists():
-                    rt.ro_db.swap_snapshot(snapshot_path)
-        return None
+
+        def _reload() -> bool:
+            snapshot_path = getattr(rt, "snapshot_path", None)
+            if snapshot_path is not None and snapshot_path.exists():
+                rt.ro_db.swap_snapshot(snapshot_path)
+                return True
+            return False
+
+        return run_with_snapshot_reload(
+            lambda: self._store().load(),
+            _reload,
+            on_exhausted=lambda: None,
+        )
 
     def save(self, mode: str) -> None:
         self._store().save(mode)

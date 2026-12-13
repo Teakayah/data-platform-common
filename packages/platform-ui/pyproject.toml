@@ -22,4 +22,4 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-platform_ui = ["locale/*.json", "assets/*.css", "assets/*.js"]
+platform_ui = ["locale/*.json", "assets/*.css", "assets/*.js", "assets/*.png", "assets/*.svg"]

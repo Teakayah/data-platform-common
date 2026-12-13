@@ -9,6 +9,7 @@ import json
 import logging
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlencode, urlparse
@@ -636,6 +637,32 @@ class RedisMSALSessionManager:
         return hmac.compare_digest(expected, token)
 
 
+def entra_groups_cache_key(redis_client: RedisClient | None, tenant_id: str, oid: str) -> str:
+    """Return the versioned Redis cache key for ``(tenant_id, oid)`` Entra group memberships."""
+    epoch = 0
+    if redis_client is not None:
+        raw_epoch = redis_client.get(f"entra:groups:epoch:{tenant_id}")
+        if raw_epoch:
+            try:
+                epoch = int(raw_epoch)
+            except (TypeError, ValueError):
+                epoch = 0
+    if epoch > 0:
+        return f"entra:groups:{tenant_id}:v{epoch}:{oid}"
+    return f"entra:groups:{tenant_id}:{oid}"
+
+
+def flush_entra_groups_cache(
+    redis_client: RedisClient,
+    tenant_id: str,
+    oid: str | None = None,
+) -> int:
+    """Invalidate cached Entra group memberships for one ``oid`` or all users via epoch bump."""
+    if oid:
+        return int(redis_client.delete(entra_groups_cache_key(redis_client, tenant_id, oid)))
+    return int(redis_client.incr(f"entra:groups:epoch:{tenant_id}"))
+
+
 class EntraJWTValidator:
     """PyJWT RS256 JWKS validator, OAuth2 OBO exchanger, and SSRF-safe Graph overage resolver."""
 
@@ -760,6 +787,26 @@ class EntraJWTValidator:
             raise AuthError("JWT tenant ID mismatch.")
         return claims
 
+    @staticmethod
+    def _extract_claim_strings(claims: Mapping[str, Any], key: str) -> tuple[str, ...]:
+        raw = claims.get(key) or []
+        return tuple(str(item) for item in raw if isinstance(item, str))
+
+    @staticmethod
+    def _infer_caller_type(
+        claims: Mapping[str, Any], raw_scp: str, roles_list: tuple[str, ...]
+    ) -> str:
+        idtyp = str(claims.get("idtyp") or "").lower()
+        is_workload = idtyp == "app" or (
+            not raw_scp
+            and bool(claims.get("azp") or claims.get("appid"))
+            and not claims.get("upn")
+            and not claims.get("preferred_username")
+        )
+        if is_workload:
+            return "workload"
+        return "admin" if any(r in ROLES for r in roles_list) else "human"
+
     async def validate_token(
         self,
         token: str,
@@ -772,12 +819,9 @@ class EntraJWTValidator:
 
         raw_scp = str(claims.get("scp") or "").strip()
         scopes = tuple(s for s in raw_scp.split() if s)
-        raw_roles = claims.get("roles") or []
-        roles_list = tuple(str(r) for r in raw_roles if isinstance(r, str))
-        raw_amr = claims.get("amr") or []
-        amr = tuple(str(a) for a in raw_amr if isinstance(a, str))
-        raw_groups = claims.get("groups") or []
-        groups = tuple(str(g) for g in raw_groups if isinstance(g, str))
+        roles_list = self._extract_claim_strings(claims, "roles")
+        amr = self._extract_claim_strings(claims, "amr")
+        groups = self._extract_claim_strings(claims, "groups")
 
         req_scopes = set(required_scopes)
         if req_scopes and not req_scopes.issubset(set(scopes)):
@@ -792,10 +836,7 @@ class EntraJWTValidator:
         if not oid:
             raise AuthError("JWT missing oid/sub claim.")
 
-        idtyp = str(claims.get("idtyp") or "").lower()
-        is_workload = idtyp == "app" or (not raw_scp and bool(claims.get("azp") or claims.get("appid")) and not claims.get("upn") and not claims.get("preferred_username"))
-        caller_type = "workload" if is_workload else ("admin" if any(r in ROLES for r in roles_list) else "human")
-
+        caller_type = self._infer_caller_type(claims, raw_scp, roles_list)
         rbac_roles = tuple(r for r in roles_list if r in ROLES)
         app_roles = tuple(r for r in roles_list if r not in ROLES)
 
@@ -858,7 +899,7 @@ class EntraJWTValidator:
         cache_ttl_seconds: int = 300,
     ) -> list[str]:
         """Resolve Entra group memberships across ``@odata.nextLink`` (SSRF-safe, 50-page cap, fail-closed)."""
-        cache_key = f"entra:groups:{self.tenant_id}:{oid}"
+        cache_key = entra_groups_cache_key(redis_client, self.tenant_id, oid)
         if redis_client is not None:
             cached = redis_client.get(cache_key)
             if cached:
@@ -909,6 +950,54 @@ class EntraJWTValidator:
             redis_client.set(cache_key, json.dumps(groups), ex=cache_ttl_seconds)
         return groups
 
+    async def resolve_entra_groups(
+        self,
+        claims: Mapping[str, Any],
+        token: str,
+        *,
+        oid: str,
+        redis_client: RedisClient | None = None,
+        cache_ttl_seconds: int = 300,
+    ) -> list[str]:
+        """Resolve Entra ID groups from inline JWT claims or Graph OBO overage (fail-closed)."""
+        inline = self._extract_claim_strings(claims, "groups")
+        if inline:
+            return sorted(set(inline))
+
+        claim_names = claims.get("_claim_names") or {}
+        overage = (
+            isinstance(claim_names, Mapping) and "groups" in claim_names
+        ) or bool(claims.get("hasgroups"))
+        if not overage or not oid:
+            return []
+
+        cache_key = entra_groups_cache_key(redis_client, self.tenant_id, oid)
+        if redis_client is not None:
+            cached = redis_client.get(cache_key)
+            if cached:
+                try:
+                    parsed = json.loads(cached)
+                    if isinstance(parsed, list):
+                        return [str(g) for g in parsed]
+                except ValueError:
+                    pass
+
+        try:
+            obo = await self.exchange_obo_token(token, (f"{GRAPH_URL_PREFIX}.default",))
+            return await self.resolve_group_overage(
+                str(obo["access_token"]),
+                oid,
+                redis_client=redis_client,
+                cache_ttl_seconds=cache_ttl_seconds,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Entra groups overage resolution failed for oid=%s (%s) — failing closed.",
+                oid,
+                type(exc).__name__,
+            )
+            return []
+
 
 __all__ = [
     "AuthError",
@@ -923,6 +1012,8 @@ __all__ = [
     "ROLES",
     "RedisMSALSessionManager",
     "check_user_roles",
+    "entra_groups_cache_key",
+    "flush_entra_groups_cache",
     "require_roles",
     "resolve_mock_persona",
     "safe_external_href",

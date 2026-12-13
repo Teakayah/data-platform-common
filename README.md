@@ -4,8 +4,8 @@ Shared Python 3.11 core library, Streamlit UI kit, pinned dependency constraints
 
 ## Repository Layout
 
-- `packages/platform-core/` — Shared Python 3.11 runtime (`config`, `redis_client`, `auth`, `middleware`, `admin`, `db`, `outbox`, `sync_worker`, `http_client`).
-- `packages/platform-ui/` — Shared Streamlit UI kit (`tokens`, `theme`, `i18n`, `chrome`, `locale/{en,fr}.json`, `assets/fonts.css`).
+- `packages/platform-core/` — Shared Python 3.11 runtime (`config`, `redis_client`, `auth`, `browser_auth`, `middleware`, `admin`, `db`, `outbox`, `sync_worker`, `http_client`, `notifications`, `preferences`, `table_api_client`).
+- `packages/platform-ui/` — Shared Streamlit UI kit (`tokens`, `theme`, `i18n`, `chrome`, `components`, `icons`, `notifications`, `state`, `locale/{en,fr}.json`, `assets/fonts.css`).
 - `constraints/platform-constraints.txt` — Pinned Python 3.11 versions matching the platform virtual environment.
 - `charts/platform-app/` — Helm library chart for non-root pods, explicit Secret references, TLS and Redis authentication settings, and a singleton sync worker.
 - `.github/workflows/` — Reusable Python CI (`reusable-python-ci.yml`) and Helm/Docker CD (`reusable-helm-cd.yml`).
@@ -42,5 +42,9 @@ The foundation workflow installs Redis and Helm and uploads JUnit and coverage r
 **Internal notifications.** Use `platform_core.notifications.NotificationFeed` to append short-lived events to the producer's Redis state transaction. Use `NotificationFollows` with the authenticated `tenant_id:object_id`, a stable page topic, and the target environment. Check the page and environment permissions on follow, unfollow, and every read. Filter feed events with `filter_follow_events` using the stored follow timestamp. Pass an opaque browser scope, generic localized messages, and same-page query parameters to `platform_ui.notifications.render_browser_notifications`. The local component requests Chrome permission after a click and deduplicates deliveries across tabs. Serve the UI over trusted internal HTTPS. Chrome displays events from the app's existing internal refresh while the followed view is open.
 
 **Admin mutations.** Invoke `IdempotencyGuard.execute` after authorization and target-environment checks. Use a TTL longer than the maximum mutation runtime. If execution fails before recording a response, the reservation stays until its TTL so a retry cannot immediately repeat a mutation that may already have succeeded.
+
+**Entra ID group resolution.** Use `EntraJWTValidator.resolve_entra_groups(claims, token, oid=..., redis_client=...)` when services need consistent group membership resolution across inline `groups` claims and Microsoft Graph OBO/client-credentials group overage (`_claim_names.groups`). Use `flush_entra_groups_cache(redis_client, tenant_id, oid=...)` to invalidate a single caller or bump the tenant-wide epoch (`entra_groups_cache_key`) when catalog permissions change.
+
+**Table Data API Discovery Client (`platform_core.table_api_client`).** Use `fetch_authorized_published_apis(bearer_token=..., base_url=...)`, `request_api_publication(...)`, and `build_consumer_snippets(...)` from UI surfaces (`data-dictionary`, `data-portal`, and `admin-console`). The client maintains a thread-safe in-memory 60 s TTL cache keyed by `(base_url, sha256(token))`, fails open to `{}` without caching transient errors, and clears cached entries via `clear_published_apis_cache()` or on successful self-service publication requests (`200`/`201`).
 
 **Kubernetes and release.** Add `platform-app` as a Helm dependency and pass its values under the dependency name or alias. Render the named templates with the subchart context. Set the actual image, service port, ingress, identity configuration, and Redis URL and password Secret references. The worker image supplies the entry point and warehouse configuration. Use persistent storage accessible from all snapshot readers when sharing a single snapshot path. Use `values-prefix: platform-app.` when calling the reusable release workflow for the dependency as named. That workflow scans the built image before publication and deploys the registry digest.

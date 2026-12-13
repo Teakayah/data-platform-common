@@ -12,7 +12,13 @@ from platform_core.auth import safe_external_href
 
 from platform_ui.components import render_badge_row, render_eyebrow
 from platform_ui.i18n import t
-from platform_ui.icons import build_wordmark_svg, inline_icon_svg, material_icon
+from platform_ui.icons import (
+    LOGO_MARK_RAW_SVG,
+    build_wordmark_svg,
+    inline_icon_svg,
+    material_icon,
+    svg_to_data_uri,
+)
 from platform_ui.theme import (
     DEFAULT_BRAND_PROFILE,
     ThemePreferences,
@@ -22,21 +28,36 @@ from platform_ui.theme import (
 )
 from platform_ui.tokens import ALLOWED_THEME_MODES
 
-LOGO_MARK_SVG = """<svg class="platform-default-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" height="30" role="img" aria-label="Platform logo">
-  <rect x="4.5" y="6.5" width="55" height="51" rx="1" fill="#FAF7F0" stroke="#14110C" stroke-width="1.5"/>
-  <line x1="4.5" y1="19" x2="59.5" y2="19" stroke="#14110C" stroke-width="1.25"/>
-  <circle cx="11" cy="12.75" r="2.5" fill="#B8362A"/>
-  <line x1="10" y1="28" x2="54" y2="28" stroke="#C9C2B4" stroke-width="1.25"/>
-  <line x1="10" y1="36" x2="54" y2="36" stroke="#C9C2B4" stroke-width="1.25"/>
-  <line x1="10" y1="44" x2="40" y2="44" stroke="#C9C2B4" stroke-width="1.25"/>
-</svg>"""
-
-MS_LOGO_SVG = """<svg width="16" height="16" viewBox="0 0 23 23" fill="none" aria-hidden="true">
+MS_LOGO_RAW_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 23 23" fill="none">
   <rect x="1" y="1" width="10" height="10" fill="#F25022"/>
   <rect x="12" y="1" width="10" height="10" fill="#7FBA00"/>
   <rect x="1" y="12" width="10" height="10" fill="#00A4EF"/>
   <rect x="12" y="12" width="10" height="10" fill="#FFB900"/>
 </svg>"""
+
+LOGO_MARK_SVG = (
+    f'<img class="platform-default-logo" src="{svg_to_data_uri(LOGO_MARK_RAW_SVG)}" '
+    'width="30" height="30" alt="Platform logo" style="width:30px;height:30px;display:block;flex:0 0 auto;" />'
+)
+
+MS_LOGO_SVG = (
+    f'<img src="{svg_to_data_uri(MS_LOGO_RAW_SVG)}" width="16" height="16" alt="" '
+    'aria-hidden="true" style="width:16px;height:16px;display:inline-block;vertical-align:middle;flex:0 0 auto;" />'
+)
+
+
+_DEFAULT_BRAND_TITLES = frozenset({"data platform", "plateforme de données"})
+
+
+def format_brand_title(app_name: str, brand_profile: Mapping[str, Any] | None = None) -> str:
+    """Format a consistent platform header title combining optional org branding with ``app_name``."""
+    clean_app = str(app_name or "").strip() or "Data Platform"
+    company = str((brand_profile or {}).get("company_name") or "").strip()
+    if not company or company.lower() in _DEFAULT_BRAND_TITLES:
+        return clean_app
+    if clean_app.lower() in company.lower():
+        return company
+    return f"{company} · {clean_app}"
 
 
 def build_header_observer_js(
@@ -45,14 +66,22 @@ def build_header_observer_js(
     locale: str = "en",
     page_title: str | None = None,
     enable_search_shortcut: bool = True,
+    persist_cookie: bool = True,
 ) -> str:
     """Return guarded single-observer JS syncing theme, ``<html lang>``, title, ``⌘K`` shortcut, and logos."""
     safe_mode = theme_mode if theme_mode in ALLOWED_THEME_MODES else "system"
     safe_locale = "fr" if str(locale).strip().lower() == "fr" else "en"
-    title_stmt = (
-        f"if (parentDoc) {{ parentDoc.title = {_json.dumps(str(page_title))}; }}\n"
-        if page_title
+    cookie_stmt = (
+        f'if (parentDoc) {{ parentDoc.cookie = "platform_theme_mode={safe_mode}; path=/; SameSite=Lax; max-age=31536000"; }}'
+        if persist_cookie
         else ""
+    )
+    title_stmt = (
+        f"var __expectedTitle = {_json.dumps(str(page_title))};\n"
+        f"  window.__platformExpectedTitle = __expectedTitle;\n"
+        f"  if (parentDoc) {{ parentDoc.title = {_json.dumps(str(page_title))}; }}\n"
+        if page_title
+        else "  window.__platformExpectedTitle = null;\n"
     )
     shortcut_stmt = (
         """
@@ -93,7 +122,7 @@ def build_header_observer_js(
     root.setAttribute("data-theme", "{safe_mode}");
     root.setAttribute("lang", "{safe_locale}");
   }}
-  try {{ if (parentDoc) {{ parentDoc.cookie = "platform_theme_mode={safe_mode}; path=/; SameSite=Lax; max-age=31536000"; }} }} catch (e) {{}}
+  try {{ {cookie_stmt} }} catch (e) {{}}
   {title_stmt}
   {shortcut_stmt}
   if (window.__platformHeaderObserver) {{
@@ -105,6 +134,9 @@ def build_header_observer_js(
     return;
   }}
   var observer = new MutationObserver(function() {{
+    if (parentDoc && window.__platformExpectedTitle && parentDoc.title !== window.__platformExpectedTitle) {{
+      parentDoc.title = window.__platformExpectedTitle;
+    }}
     var imgs = target.querySelectorAll("img.platform-brand-logo");
     imgs.forEach(function(img) {{
       if (img.complete && img.naturalWidth === 0) {{
@@ -152,6 +184,179 @@ def build_brand_logo_html(
     )
 
 
+def _render_header_brand(
+    *,
+    resolved_title: str,
+    logo_html: str,
+    badge_html_str: str,
+    on_brand_click: Callable[[], None] | None,
+) -> bool:
+    """Render the left brand logo, clickable or static title, and optional status pill."""
+    if on_brand_click is None:
+        st.html(
+            f'<div class="platform-brand">{logo_html}<strong>{_html.escape(resolved_title)}</strong>{badge_html_str}</div>',
+            width="content",
+        )
+        return False
+
+    clicked = False
+    with st.container(key="platform_brand_btn", horizontal=True, width="content", vertical_alignment="center"):
+        st.html(f'<div class="platform-brand-logo-wrap">{logo_html}</div>', width="content")
+        if st.button(resolved_title, key="platform_brand_home_btn"):
+            clicked = True
+            on_brand_click()
+        if badge_html_str:
+            st.html(badge_html_str, width="content")
+    return clicked
+
+
+def _render_header_controls(
+    *,
+    locale: str,
+    on_locale_change: Callable[[str], None] | None,
+    resolved_theme: str,
+    on_theme_change: Callable[[str], None] | None,
+    theme_preferences: ThemePreferences | None,
+    user_email: str,
+    user_role: str,
+    user_name: str,
+    user_department: str,
+    on_sign_out: Callable[[], None] | None,
+) -> tuple[str, str, bool]:
+    """Render right-hand masthead controls: EN/FR toggle, theme toggle, account badge, and sign-out."""
+    selected_locale = locale
+    selected_theme = resolved_theme
+    signed_out = False
+
+    with st.container(key="platform_header_controls", horizontal=True, width="content", vertical_alignment="center"):
+        with st.container(key="platform_language", horizontal=True, width="content", gap=None):
+            for choice in ("en", "fr"):
+                if st.button(
+                    t(f"language.{choice}", locale=locale),
+                    key=f"platform_lang_{choice}",
+                    type="primary" if locale == choice else "secondary",
+                    help=t("nav.aria_language_selector", locale=locale),
+                ):
+                    selected_locale = choice
+                    if on_locale_change is not None:
+                        on_locale_change(choice)
+
+        with st.container(key="platform_theme", horizontal=True, width="content", gap=None):
+            for mode in ALLOWED_THEME_MODES:
+                if st.button(
+                    t(f"theme.{mode}", locale=locale),
+                    key=f"platform_theme_{mode}",
+                    type="primary" if resolved_theme == mode else "secondary",
+                ):
+                    selected_theme = set_theme_mode(mode, preferences=theme_preferences)
+                    if on_theme_change is not None:
+                        on_theme_change(mode)
+
+        if user_email or user_name:
+            dept_badge = (
+                f'<span class="platform-badge platform-badge-info">{_html.escape(user_department)}</span> '
+                if user_department
+                else ""
+            )
+            account_text = user_name or user_role or user_email
+            st.html(
+                f'<span class="platform-account-group" title="{_html.escape(user_email, quote=True)}">'
+                f'{dept_badge}<span class="platform-account">{_html.escape(account_text)}</span></span>',
+                width="content",
+            )
+            if st.button(
+                t("common.sign_out", locale=locale),
+                key="platform_sign_out",
+                icon=material_icon("logout"),
+            ):
+                signed_out = True
+                try:
+                    was_explicit = bool(st.session_state.get("_platform_theme_explicit"))
+                    st.session_state["_platform_theme_explicit"] = False
+                    st.session_state["_platform_theme_sync_cookie"] = (
+                        was_explicit or bool(st.session_state.get("_platform_theme_sync_cookie"))
+                    )
+                except Exception:
+                    pass
+                if on_sign_out is not None:
+                    on_sign_out()
+
+    return selected_locale, selected_theme, signed_out
+
+
+def _render_nav_buttons(
+    items: Sequence[tuple[str, str]],
+    *,
+    nav_icons: Mapping[str, str] | None,
+    active_tab: str,
+    on_tab_select: Callable[[str], None] | None,
+) -> str | None:
+    """Render a slice of header tab buttons and return the clicked tab id, if any."""
+    clicked_tab: str | None = None
+    for tab_id, tab_label in items:
+        icon_token = material_icon(nav_icons[tab_id]) if nav_icons and tab_id in nav_icons else None
+        if st.button(
+            tab_label,
+            key=f"platform_nav_{tab_id}",
+            type="primary" if tab_id == active_tab else "secondary",
+            icon=icon_token,
+        ):
+            clicked_tab = tab_id
+            if on_tab_select is not None:
+                on_tab_select(tab_id)
+    return clicked_tab
+
+
+def _render_header_nav(
+    *,
+    nav_tabs: Sequence[tuple[str, str]],
+    nav_icons: Mapping[str, str] | None,
+    show_nav_indices: bool,
+    active_tab: str,
+    companion_link: tuple[str, str] | None,
+    companion_before_admin: bool,
+    on_tab_select: Callable[[str], None] | None,
+) -> str | None:
+    """Render primary navigation bar and optional companion app link."""
+    if not (nav_tabs or companion_link):
+        return None
+
+    selected_tab: str | None = None
+
+    def _render_nav_items() -> None:
+        nonlocal selected_tab
+        safe_companion_url = safe_external_href(companion_link[1]) if companion_link else None
+        admin_split = companion_before_admin and any(tid == "admin" for tid, _ in nav_tabs)
+        before_admin = [(tid, lbl) for tid, lbl in nav_tabs if not admin_split or tid != "admin"]
+        admin_only = [(tid, lbl) for tid, lbl in nav_tabs if admin_split and tid == "admin"]
+
+        first_pick = _render_nav_buttons(
+            before_admin, nav_icons=nav_icons, active_tab=active_tab, on_tab_select=on_tab_select
+        )
+        if first_pick is not None:
+            selected_tab = first_pick
+        if companion_link and safe_companion_url:
+            st.link_button(
+                companion_link[0],
+                safe_companion_url,
+                icon=material_icon("external"),
+            )
+        second_pick = _render_nav_buttons(
+            admin_only, nav_icons=nav_icons, active_tab=active_tab, on_tab_select=on_tab_select
+        )
+        if second_pick is not None:
+            selected_tab = second_pick
+
+    if show_nav_indices:
+        with st.container(key="platform_nav_numbered"):
+            with st.container(key="platform_nav", horizontal=True, gap="small"):
+                _render_nav_items()
+    else:
+        with st.container(key="platform_nav", horizontal=True, gap="small"):
+            _render_nav_items()
+    return selected_tab
+
+
 def render_header(
     *,
     app_title: str | None = None,
@@ -185,126 +390,63 @@ def render_header(
     logo_html = build_brand_logo_html(profile, locale=locale)
 
     selected_tab = active_tab
-    selected_locale = locale
-    selected_theme = resolved_theme
-    signed_out = False
     badge_html_str = (
         f'<span class="platform-brand-pill">{_html.escape(brand_badge)}</span>' if brand_badge else ""
     )
 
     with st.container(key="platform_masthead"):
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-            if on_brand_click is not None:
-                with st.container(key="platform_brand_btn", horizontal=True, width="content", vertical_alignment="center"):
-                    st.html(f'<div class="platform-brand-logo-wrap">{logo_html}</div>', width="content")
-                    if st.button(resolved_title, key="platform_brand_home_btn"):
-                        selected_tab = "overview"
-                        on_brand_click()
-                    if badge_html_str:
-                        st.html(badge_html_str, width="content")
-            else:
-                st.html(
-                    f'<div class="platform-brand">{logo_html}<strong>{_html.escape(resolved_title)}</strong>{badge_html_str}</div>',
-                    width="content",
-                )
-            with st.container(key="platform_header_controls", horizontal=True, width="content", vertical_alignment="center"):
-                with st.container(key="platform_language", horizontal=True, width="content", gap=None):
-                    for choice in ("en", "fr"):
-                        if st.button(
-                            t(f"language.{choice}", locale=locale),
-                            key=f"platform_lang_{choice}",
-                            type="primary" if locale == choice else "secondary",
-                            help=t("nav.aria_language_selector", locale=locale),
-                        ):
-                            selected_locale = choice
-                            if on_locale_change is not None:
-                                on_locale_change(choice)
-                with st.container(key="platform_theme", horizontal=True, width="content", gap=None):
-                    for mode in ALLOWED_THEME_MODES:
-                        if st.button(
-                            t(f"theme.{mode}", locale=locale),
-                            key=f"platform_theme_{mode}",
-                            type="primary" if resolved_theme == mode else "secondary",
-                        ):
-                            selected_theme = set_theme_mode(mode, preferences=theme_preferences)
-                            if on_theme_change is not None:
-                                on_theme_change(mode)
-                if user_email or user_name:
-                    dept_badge = (
-                        f'<span class="platform-badge platform-badge-info">{_html.escape(user_department)}</span> '
-                        if user_department
-                        else ""
-                    )
-                    account_text = user_name or user_role or user_email
-                    st.html(
-                        f'<span class="platform-account-group" title="{_html.escape(user_email, quote=True)}">'
-                        f'{dept_badge}<span class="platform-account">{_html.escape(account_text)}</span></span>',
-                        width="content",
-                    )
-                    if st.button(
-                        t("common.sign_out", locale=locale),
-                        key="platform_sign_out",
-                        icon=material_icon("logout"),
-                    ):
-                        signed_out = True
-                        try:
-                            st.session_state["_platform_theme_explicit"] = False
-                        except Exception:
-                            pass
-                        if on_sign_out is not None:
-                            on_sign_out()
+            if _render_header_brand(
+                resolved_title=resolved_title,
+                logo_html=logo_html,
+                badge_html_str=badge_html_str,
+                on_brand_click=on_brand_click,
+            ):
+                selected_tab = "overview"
 
-        if nav_tabs or companion_link:
-            def _render_nav_items() -> None:
-                nonlocal selected_tab
-                safe_companion_url = safe_external_href(companion_link[1]) if companion_link else None
-                admin_split = companion_before_admin and any(tid == "admin" for tid, _ in nav_tabs)
-                before_admin = [(tid, lbl) for tid, lbl in nav_tabs if not admin_split or tid != "admin"]
-                admin_only = [(tid, lbl) for tid, lbl in nav_tabs if admin_split and tid == "admin"]
+            selected_locale, selected_theme, signed_out = _render_header_controls(
+                locale=locale,
+                on_locale_change=on_locale_change,
+                resolved_theme=resolved_theme,
+                on_theme_change=on_theme_change,
+                theme_preferences=theme_preferences,
+                user_email=user_email,
+                user_role=user_role,
+                user_name=user_name,
+                user_department=user_department,
+                on_sign_out=on_sign_out,
+            )
 
-                for tab_id, tab_label in before_admin:
-                    icon_token = material_icon(nav_icons[tab_id]) if nav_icons and tab_id in nav_icons else None
-                    if st.button(
-                        tab_label,
-                        key=f"platform_nav_{tab_id}",
-                        type="primary" if tab_id == active_tab else "secondary",
-                        icon=icon_token,
-                    ):
-                        selected_tab = tab_id
-                        if on_tab_select is not None:
-                            on_tab_select(tab_id)
-                if companion_link and safe_companion_url:
-                    st.link_button(
-                        companion_link[0],
-                        safe_companion_url,
-                        icon=material_icon("external"),
-                    )
-                for tab_id, tab_label in admin_only:
-                    icon_token = material_icon(nav_icons[tab_id]) if nav_icons and tab_id in nav_icons else None
-                    if st.button(
-                        tab_label,
-                        key=f"platform_nav_{tab_id}",
-                        type="primary" if tab_id == active_tab else "secondary",
-                        icon=icon_token,
-                    ):
-                        selected_tab = tab_id
-                        if on_tab_select is not None:
-                            on_tab_select(tab_id)
-
-            if show_nav_indices:
-                with st.container(key="platform_nav_numbered"):
-                    with st.container(key="platform_nav", horizontal=True, gap="small"):
-                        _render_nav_items()
-            else:
-                with st.container(key="platform_nav", horizontal=True, gap="small"):
-                    _render_nav_items()
+        nav_pick = _render_header_nav(
+            nav_tabs=nav_tabs,
+            nav_icons=nav_icons,
+            show_nav_indices=show_nav_indices,
+            active_tab=active_tab,
+            companion_link=companion_link,
+            companion_before_admin=companion_before_admin,
+            on_tab_select=on_tab_select,
+        )
+        if nav_pick is not None:
+            selected_tab = nav_pick
 
     if inject_observer:
         with st.container(key="platform_bg_stage_wrap"):
             st.html(build_background_stage_html())
         with st.container(key="platform_logo_fallback"):
+            try:
+                should_persist_cookie = bool(
+                    st.session_state.get("_platform_theme_explicit")
+                    or st.session_state.get("_platform_theme_sync_cookie")
+                )
+            except Exception:
+                should_persist_cookie = False
             st.html(
-                build_header_observer_js(selected_theme, locale=selected_locale, page_title=page_title),
+                build_header_observer_js(
+                    selected_theme,
+                    locale=selected_locale,
+                    page_title=page_title,
+                    persist_cookie=should_persist_cookie,
+                ),
                 unsafe_allow_javascript=True,
             )
 
@@ -474,8 +616,8 @@ def render_status_card(
 
 
 def append_theme_query_param(url: str | None, theme_mode: str | None) -> str | None:
-    """Append ``?theme=light|dark`` to an outbound companion URL if not already present."""
-    if not url or theme_mode not in ("light", "dark"):
+    """Append the selected theme to an outbound companion URL if not already present."""
+    if not url or theme_mode not in ALLOWED_THEME_MODES:
         return url
     parsed = urlsplit(str(url))
     params = parse_qsl(parsed.query, keep_blank_values=True)
@@ -539,12 +681,14 @@ def render_signin_hero(
 
 __all__ = [
     "LOGO_MARK_SVG",
+    "MS_LOGO_RAW_SVG",
     "MS_LOGO_SVG",
     "append_theme_query_param",
     "build_background_stage_html",
     "build_brand_hero_mark_html",
     "build_brand_logo_html",
     "build_header_observer_js",
+    "format_brand_title",
     "render_brand_hero_mark",
     "render_confirmation_modal",
     "render_footer",

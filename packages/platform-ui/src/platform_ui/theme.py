@@ -7,12 +7,13 @@ import re
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping
 
 import httpx
 import streamlit as st
 from platform_core.config import is_airgapped_mode as _core_is_airgapped_mode
 from platform_core.http_client import create_sync_client
+from platform_core.preferences import ThemePreferences as ThemePreferences
 
 from platform_ui.tokens import (
     ALLOWED_THEME_MODES,
@@ -51,11 +52,6 @@ def is_airgapped_mode() -> bool:
     return _core_is_airgapped_mode()
 
 
-class ThemePreferences(Protocol):
-    def load(self) -> str | None: ...
-    def save(self, mode: str) -> None: ...
-
-
 _THEME_COOKIE_NAME = "platform_theme_mode"
 
 
@@ -65,6 +61,13 @@ def _normalize_theme_choice(raw: Any) -> str | None:
         if val in ALLOWED_THEME_MODES:
             return val
     return None
+
+
+def _read_query_param_theme_mode() -> str | None:
+    try:
+        return _normalize_theme_choice(st.query_params.get("theme"))
+    except Exception:
+        return None
 
 
 def _read_cookie_theme_mode() -> str | None:
@@ -94,33 +97,52 @@ def _write_session_theme(mode: str, *, explicit: bool | None = None) -> None:
 
 
 def get_theme_mode(default: str = "system", *, preferences: ThemePreferences | None = None) -> str:
-    """Resolve active theme across session state, durable store, browser cookie, and default."""
+    """Resolve the signed-in preference, using browser state as a fallback."""
     fallback = _normalize_theme_choice(default) or "system"
     session_mode, is_explicit = _read_session_theme()
     saved_mode = _normalize_theme_choice(preferences.load()) if preferences is not None else None
     cookie_mode = _read_cookie_theme_mode()
-
+    qp_mode = _read_query_param_theme_mode()
+    if saved_mode is not None:
+        _write_session_theme(saved_mode, explicit=False)
+        try:
+            st.session_state["_platform_theme_sync_cookie"] = saved_mode != cookie_mode
+            st.session_state["_platform_theme_qp_applied"] = qp_mode
+        except Exception:
+            pass
+        return saved_mode
     if is_explicit and session_mode is not None:
-        if preferences is not None and saved_mode != session_mode:
+        if preferences is not None:
             preferences.save(session_mode)
         return session_mode
-    if saved_mode is not None:
-        _write_session_theme(saved_mode)
-        return saved_mode
-    if session_mode is not None:
-        return session_mode
-    if cookie_mode is not None:
-        _write_session_theme(cookie_mode)
-        return cookie_mode
-    return fallback
+
+    if qp_mode is not None:
+        try:
+            applied = _normalize_theme_choice(st.session_state.get("_platform_theme_qp_applied"))
+        except Exception:
+            applied = None
+        if applied != qp_mode:
+            try:
+                st.session_state["_platform_theme_qp_applied"] = qp_mode
+            except Exception:
+                pass
+            _write_session_theme(qp_mode, explicit=False)
+            return qp_mode
+    return session_mode or cookie_mode or fallback
 
 
 def set_theme_mode(mode: str, *, preferences: ThemePreferences | None = None) -> str:
-    """Validate and persist theme mode across session state and optional preference store."""
+    """Validate and persist theme mode across session state, query param, and optional preference store."""
     normalized = _normalize_theme_choice(mode)
     if normalized is None:
         raise ValueError(f"Invalid theme mode: {mode!r}. Expected one of {ALLOWED_THEME_MODES}.")
     _write_session_theme(normalized, explicit=True)
+    try:
+        if "theme" in st.query_params:
+            st.query_params["theme"] = normalized
+        st.session_state["_platform_theme_qp_applied"] = normalized
+    except Exception:
+        pass
     if preferences is not None:
         preferences.save(normalized)
     return normalized
@@ -367,24 +389,10 @@ def discover_streamlit_widgets(paths: Sequence[Path | str]) -> set[str]:
     return found
 
 
-def audit_theme_css_wcag(
-    css: str,
-    *,
-    required_widgets: Sequence[str] | set[str] | None = None,
-) -> list[str]:
-    """Audit emitted CSS so React portals, root vars, and all active Streamlit widgets pass WCAG."""
-    stripped = re.sub(r"/\*.*?\*/", "", css or "", flags=re.S)
+def _audit_portal_surfaces(decl_by_selector: list[tuple[str, str]]) -> list[str]:
+    """Verify React portal selectors and control rules escape ``.stApp`` trapping."""
     violations: list[str] = []
-    decl_by_selector: list[tuple[str, str]] = [
-        (sel.strip(), body.strip()) for sel, body in _CSS_RULE_RE.findall(stripped)
-    ]
-
-    for root_var in ("--background-color", "--secondary-background-color", "--text-color", "--primary-color"):
-        if f"{root_var}:" not in stripped:
-            violations.append(f"Root Streamlit theme variable missing: {root_var}")
-
     for sel, _body in decl_by_selector:
-        # Reject ".stApp [data-testid='stDialog']" descendant rules; allow ":is(.stApp, [data-testid='stDialog'])".
         for portal_root in _PORTAL_ROOTS:
             if portal_root in sel and re.search(rf"\.stApp\s+{re.escape(portal_root)}", sel):
                 violations.append(f"Portal selector trapped inside .stApp: {sel}")
@@ -406,17 +414,22 @@ def audit_theme_css_wcag(
         if not (has_bg and has_fg):
             violations.append(f"{label} ({portal_sel}) must set explicit token background and foreground color.")
 
-    for control_sel in (
-        '[data-testid="stCaptionContainer"]',
-        '[data-testid="stMarkdownContainer"] a',
-    ):
+    for control_sel in ('[data-testid="stCaptionContainer"]', '[data-testid="stMarkdownContainer"] a'):
         covered = any(
             control_sel in sel and ('[data-testid="stDialog"]' in sel or ".stApp" not in sel)
             for sel, _body in decl_by_selector
         )
         if not covered:
             violations.append(f"Control rule {control_sel} is not scoped to [data-testid=\"stDialog\"] portals.")
+    return violations
 
+
+def _audit_widget_coverage(
+    decl_by_selector: list[tuple[str, str]],
+    required_widgets: Sequence[str] | set[str] | None,
+) -> list[str]:
+    """Verify required Streamlit widgets have shared WCAG background/foreground rules."""
+    violations: list[str] = []
     widgets_to_check = (
         sorted(set(required_widgets))
         if required_widgets is not None
@@ -444,7 +457,25 @@ def audit_theme_css_wcag(
             has_fg = bool(re.search(r"(?:^|[;\s])color\s*:\s*var\(--", combined))
             if not (has_bg and has_fg):
                 violations.append(f"Widget '{widget}' ({target_sel}) lacks explicit background and foreground color tokens.")
+    return violations
 
+
+def audit_theme_css_wcag(
+    css: str,
+    *,
+    required_widgets: Sequence[str] | set[str] | None = None,
+) -> list[str]:
+    """Audit emitted CSS so React portals, root vars, and all active Streamlit widgets pass WCAG."""
+    stripped = re.sub(r"/\*.*?\*/", "", css or "", flags=re.S)
+    violations: list[str] = []
+    decl_by_selector: list[tuple[str, str]] = [
+        (sel.strip(), body.strip()) for sel, body in _CSS_RULE_RE.findall(stripped)
+    ]
+    for root_var in ("--background-color", "--secondary-background-color", "--text-color", "--primary-color"):
+        if f"{root_var}:" not in stripped:
+            violations.append(f"Root Streamlit theme variable missing: {root_var}")
+    violations.extend(_audit_portal_surfaces(decl_by_selector))
+    violations.extend(_audit_widget_coverage(decl_by_selector, required_widgets))
     return violations
 
 

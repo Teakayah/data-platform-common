@@ -78,13 +78,12 @@ body [data-baseweb="tab-border"]{background-color:var(--ink-20)}
 [data-testid="stTooltipContent"],[data-baseweb="tooltip"]>div{background:var(--ink);color:var(--paper);border:1px solid var(--ink-20);border-radius:var(--editorial-radius)}
 [data-testid="stToast"]{background:var(--paper-deep);color:var(--ink);border:1px solid var(--ink-20);border-left:3px solid var(--accent);border-radius:var(--editorial-radius)}
 [data-testid="stToast"] :is(p,span,div){color:var(--ink)}
-
 .st-key-platform_masthead{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--paper) 92%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--ink-20);padding:.55rem 0 0;margin-bottom:.75rem}
-.platform-brand{display:flex;align-items:center;gap:.6rem;min-height:44px}
-.platform-brand>strong{font:600 clamp(1.15rem,2.4vw,1.6rem)/1.1 var(--font-display);color:var(--ink)}
+.platform-brand{display:flex;align-items:center;gap:.6rem;min-height:44px;color:var(--ink)}
+.platform-brand>strong,.stApp .st-key-platform_brand_btn [data-testid="stButton"] :is(button,p){font:500 22px/1.1 var(--font-display);letter-spacing:-.01em}
 .platform-brand-logo-wrap{display:inline-flex;align-items:center}
 .platform-brand-pill{font:600 .64rem/1.2 var(--font-mono);letter-spacing:.1em;text-transform:uppercase;padding:.16rem .5rem;border:1px solid var(--ink);border-radius:999px;color:var(--ink)}
-.stApp .st-key-platform_brand_btn [data-testid="stButton"] button{border:0;background:transparent;padding:.15rem .3rem;min-height:36px;font:600 clamp(1.15rem,2.4vw,1.6rem)/1.1 var(--font-display);color:var(--ink)}
+.stApp .st-key-platform_brand_btn [data-testid="stButton"] button{border:0;background:transparent;padding:.15rem .3rem;min-height:36px;color:var(--ink)}
 .stApp .st-key-platform_brand_btn [data-testid="stButton"] button:hover{background:transparent;border-color:transparent;color:var(--accent-ink)}
 .platform-default-logo{flex:0 0 auto;width:34px;height:34px}
 .platform-account-group{display:inline-flex;align-items:center;gap:.45rem}
@@ -107,7 +106,7 @@ body [data-baseweb="tab-border"]{background-color:var(--ink-20)}
 .stApp :is(.st-key-portal_hero,.st-key-platform_signin_intro){border:1px solid var(--ink-10);border-top:1px solid var(--ink);border-radius:0;padding:clamp(1rem,3.1vw,2.25rem);background:var(--paper-deep)}
 .stApp .st-key-platform_signin_panel{padding:clamp(1rem,2vw,1.5rem);border:1px solid var(--ink-10);border-top:2px solid var(--accent);border-radius:0;background:var(--paper)}
 .platform-wordmark-svg{display:block;height:48px;max-width:280px;width:auto;margin-bottom:1rem}
-.platform-sso-btn{display:inline-flex;width:100%;align-items:center;justify-content:center;gap:.55rem;padding:.7rem 1rem;margin-bottom:.85rem;background:var(--ink);color:var(--paper);border:1px solid var(--ink);border-radius:var(--editorial-radius);font:600 .88rem/1.3 var(--font-sans);text-decoration:none;transition:background-color 120ms,color 120ms}
+.platform-sso-btn{display:inline-flex;width:100%;align-items:center;justify-content:center;gap:.55rem;padding:.7rem 1rem;margin-bottom:.85rem;background:var(--ink);color:var(--paper);border:1px solid var(--ink);border-radius:var(--editorial-radius);font:600 .88rem/1.3 var(--font-sans);text-decoration:none;transition:background-color .12s,color .12s}
 .platform-sso-btn:hover{background:var(--ink-90);color:var(--paper)}
 .platform-sso-brand{display:inline-flex;align-items:center;gap:.45rem;margin-bottom:.45rem;font:600 .78rem/1.2 var(--font-sans);color:var(--ink-60)}
 :is([class*="st-key-platform_selector_grid_"],[class*="st-key-platform_chip_grid_"]) :is([data-testid="stHorizontalBlock"],[data-testid="stColumn"],[data-testid="stColumn"] [data-testid="stVerticalBlock"],[data-testid="stElementContainer"],[data-testid="stButton"]){display:flex;align-items:stretch;flex:1 1 auto;height:100%}
