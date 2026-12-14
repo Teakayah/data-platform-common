@@ -10,9 +10,12 @@ from typing import Any
 
 import httpx
 
+from platform_core.config import is_mock_auth_enabled
+
 logger = logging.getLogger(__name__)
 
 _CACHE_LOCK = threading.Lock()
+_MAX_CACHE_ENTRIES = 256
 _PUBLISHED_APIS_CACHE: dict[tuple[str, str], tuple[float, dict[str, dict[str, Any]]]] = {}
 
 
@@ -22,7 +25,11 @@ def get_table_api_base_url() -> str:
 
 
 def _resolve_bearer_token(bearer_token: str | None) -> str:
-    return (bearer_token or os.getenv("TABLE_DATA_API_MOCK_TOKEN") or "").strip()
+    if bearer_token and bearer_token.strip():
+        return bearer_token.strip()
+    if is_mock_auth_enabled():
+        return (os.getenv("TABLE_DATA_API_MOCK_TOKEN") or "").strip()
+    return ""
 
 
 def _auth_headers(bearer_token: str | None) -> dict[str, str]:
@@ -93,8 +100,16 @@ def fetch_authorized_published_apis(
         return {}
 
     if ttl_seconds > 0:
+        write_now = time.monotonic()
         with _CACHE_LOCK:
-            _PUBLISHED_APIS_CACHE[key] = (time.monotonic() + ttl_seconds, dict(mapped))
+            expired = [k for k, (exp, _) in _PUBLISHED_APIS_CACHE.items() if write_now >= exp]
+            for k in expired:
+                _PUBLISHED_APIS_CACHE.pop(k, None)
+            _PUBLISHED_APIS_CACHE.pop(key, None)
+            while len(_PUBLISHED_APIS_CACHE) >= _MAX_CACHE_ENTRIES:
+                oldest_key = next(iter(_PUBLISHED_APIS_CACHE))
+                _PUBLISHED_APIS_CACHE.pop(oldest_key, None)
+            _PUBLISHED_APIS_CACHE[key] = (write_now + ttl_seconds, dict(mapped))
     return mapped
 
 

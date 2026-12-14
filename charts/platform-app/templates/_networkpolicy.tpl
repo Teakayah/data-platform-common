@@ -45,14 +45,36 @@ spec:
   {{- end }}
   egress:
     {{- if .Values.networkPolicy.allowDns }}
-    - ports:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "kube-system" .Values.networkPolicy.dnsNamespace | quote }}
+          podSelector:
+            matchLabels:
+              k8s-app: {{ default "kube-dns" .Values.networkPolicy.dnsPodLabel | quote }}
+      ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
     {{- end }}
+    {{- range $peer := .Values.networkPolicy.egressPeers }}
+    - to:
+        {{- toYaml $peer.to | nindent 8 }}
+      {{- with $peer.ports }}
+      ports:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
     {{- range $p := .Values.networkPolicy.egressPorts }}
-    - ports:
+    - {{- with $.Values.networkPolicy.egressCidrs }}
+      to:
+        {{- range $cidr := . }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      {{- end }}
+      ports:
         - protocol: TCP
           port: {{ $p }}
     {{- end }}

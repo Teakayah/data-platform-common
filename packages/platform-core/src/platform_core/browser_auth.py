@@ -19,6 +19,7 @@ from platform_core.auth import (
     EntraJWTValidator,
     IdentityProviderUnavailable,
     RedisMSALSessionManager,
+    get_entra_groups_epoch,
 )
 from platform_core.config import ConfigError, get_environment
 from platform_core.redis_client import get_redis_client
@@ -110,7 +111,10 @@ class BrowserAuth:
     async def groups(self, session: dict) -> list[str]:
         if not session["groups_overage"]:
             return session["groups"]
-        cache_key = f"{self.manager.key_prefix}:graph_groups:{session['session_id']}"
+        epoch = await run_in_threadpool(
+            get_entra_groups_epoch, self.manager.redis, self.manager.tenant_id
+        )
+        cache_key = f"{self.manager.key_prefix}:graph_groups:e{epoch}:{session['session_id']}"
         cached = await run_in_threadpool(self.manager.redis.get, cache_key)
         if cached is not None:
             return json.loads(cached)

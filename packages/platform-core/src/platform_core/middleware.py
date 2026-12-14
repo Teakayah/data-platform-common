@@ -65,7 +65,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         *,
         csp: str = DEFAULT_CSP,
         enable_hsts: bool | None = None,
-        referrer_policy: str | None = None,
+        referrer_policy: str | None = "strict-origin-when-cross-origin",
         permissions_policy: str | None = None,
     ) -> None:
         super().__init__(app)
@@ -91,7 +91,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         use_hsts = (
             self.enable_hsts
             if self.enable_hsts is not None
-            else get_environment() == "production"
+            else get_environment() != "development"
         )
         if use_hsts:
             response.headers.setdefault(

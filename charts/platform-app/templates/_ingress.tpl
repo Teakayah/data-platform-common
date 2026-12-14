@@ -19,6 +19,9 @@ metadata:
     nginx.ingress.kubernetes.io/session-cookie-name: {{ default "PLATFORM_AFFINITY" .Values.ingress.stickySession.cookieName | quote }}
     nginx.ingress.kubernetes.io/session-cookie-samesite: "Lax"
     nginx.ingress.kubernetes.io/session-cookie-httponly: "true"
+    {{- if .Values.ingress.tls.enabled }}
+    nginx.ingress.kubernetes.io/session-cookie-secure: "true"
+    {{- end }}
     {{- end }}
     {{- if .Values.ingress.privateCidrs }}
     nginx.ingress.kubernetes.io/whitelist-source-range: {{ join "," .Values.ingress.privateCidrs | quote }}

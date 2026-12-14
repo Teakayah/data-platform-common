@@ -62,6 +62,11 @@ on:
       platform-common-ref:
         type: string
         default: ""
+      python-image:
+        description: Optional digest-pinned base Python image override (e.g. python:3.11-slim@sha256:...)
+        required: false
+        type: string
+        default: "python:3.11-slim"
     secrets:
       PLATFORM_COMMON_TOKEN:
         required: false
@@ -120,6 +125,9 @@ jobs:
   build-scan-and-deploy:
     needs: helm-lint-and-schema
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      platform_common_revision: ${{ steps.build-source.outputs.platform_common_revision }}
     defaults:
       run:
         working-directory: ${{ inputs.platform-common-repository != '' && 'app' || '.' }}
@@ -191,6 +199,7 @@ jobs:
           tags: ${{ inputs.image-repository }}:${{ github.sha }}
           build-args: |
             PYTHON_VERSION=3.11
+            PYTHON_IMAGE=${{ inputs.python-image }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -244,17 +253,48 @@ jobs:
           PY
           printf 'Scanned release image `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload release evidence
+        if: always() && steps.publish.outputs.digest != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-release-evidence
+          path: ${{ runner.temp }}/platform-release-evidence/
+          if-no-files-found: error
+
+  deploy:
+    needs: [helm-lint-and-schema, build-scan-and-deploy]
+    if: inputs.deploy
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.platform-common-repository != '' && 'app' || '.' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: ${{ inputs.platform-common-repository != '' && 'app' || '.' }}
+          persist-credentials: false
+
+      - name: Checkout shared platform source
+        if: inputs.platform-common-repository != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform-common-repository }}
+          ref: ${{ inputs.platform-common-ref }}
+          token: ${{ secrets.PLATFORM_COMMON_TOKEN || github.token }}
+          path: data-platform-common
+          persist-credentials: false
+
       - name: Deploy digest-pinned Helm release
-        if: inputs.deploy
         uses: azure/setup-helm@v4
         with:
           version: v3.22.1
       - name: Set up kubectl for rollout verification
-        if: inputs.deploy && inputs.deployment-components != ''
+        if: inputs.deployment-components != ''
         uses: azure/setup-kubectl@v4
 
       - name: Execute Helm upgrade with immutable image digest
-        if: inputs.deploy
         env:
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
           HELM_SITE_VALUES_B64: ${{ secrets.HELM_SITE_VALUES_B64 }}
@@ -266,7 +306,7 @@ jobs:
           DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
           HELM_VALUES_PREFIX: ${{ inputs.values-prefix }}
           IMAGE_REPOSITORY: ${{ inputs.image-repository }}
-          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          IMAGE_DIGEST: ${{ needs.build-scan-and-deploy.outputs.digest }}
           DEPLOYMENT_COMPONENTS: ${{ inputs.deployment-components }}
         run: |
           KUBECONFIG=$(mktemp)
@@ -298,11 +338,3 @@ jobs:
               --image "$IMAGE_REPOSITORY@$IMAGE_DIGEST" --components "${components[@]}" \
               --output "$RUNNER_TEMP/platform-release-evidence/rollout.json"
           fi
-
-      - name: Upload release evidence
-        if: always() && steps.publish.outputs.digest != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: platform-release-evidence
-          path: ${{ runner.temp }}/platform-release-evidence/
-          if-no-files-found: error

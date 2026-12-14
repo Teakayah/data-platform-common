@@ -10,6 +10,7 @@ from platform_core.auth import safe_external_href
 
 from platform_ui.i18n import format_number_locale
 from platform_ui.icons import inline_icon_svg, material_icon
+from platform_ui.tokens import DEFAULT_LIGHT_TOKENS, normalize_tokens
 
 _BADGE_VARIANTS = frozenset({"default", "granted", "restricted", "info", "accent"})
 
@@ -344,12 +345,16 @@ def build_brand_preview_card_html(
     card_class: str = "platform-brand-preview-card",
 ) -> str:
     """Return escaped HTML for a live light/dark brand token preview card."""
-    paper = _html.escape(str(tokens.get("paper") or "#FAF7F0"), quote=True)
-    paper_deep = _html.escape(str(tokens.get("paper_deep") or "#F2ECE0"), quote=True)
-    ink = _html.escape(str(tokens.get("ink") or "#14110C"), quote=True)
-    ink_60 = _html.escape(str(tokens.get("ink_60") or "#5C5447"), quote=True)
-    accent = _html.escape(str(tokens.get("accent") or "#B8362A"), quote=True)
-    border = _html.escape(str(tokens.get("border_control") or "#BFB7A6"), quote=True)
+    try:
+        safe_tokens = normalize_tokens(tokens, DEFAULT_LIGHT_TOKENS)
+    except ValueError:
+        safe_tokens = dict(DEFAULT_LIGHT_TOKENS)
+    paper = safe_tokens["paper"]
+    paper_deep = safe_tokens["paper_deep"]
+    ink = safe_tokens["ink"]
+    ink_60 = safe_tokens["ink_60"]
+    accent = safe_tokens["accent"]
+    border = safe_tokens["border_control"]
     safe_name = _html.escape(str(company_name))
     safe_mode = _html.escape(str(mode_label))
     safe_class = _html.escape(str(card_class or "platform-brand-preview-card"), quote=True)

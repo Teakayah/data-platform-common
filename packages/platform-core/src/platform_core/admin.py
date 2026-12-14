@@ -412,6 +412,19 @@ class AdminAuditStore:
         return events[:capped]
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula injection when exporting arbitrary text to CSV."""
+    if value is None or not isinstance(value, str):
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if value.startswith(_CSV_FORMULA_PREFIXES) or stripped.startswith(_CSV_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
 __all__ = [
     "AUDIT_TABLE_NAME",
     "AdminAuditStore",
@@ -423,5 +436,6 @@ __all__ = [
     "idempotency_dependency",
     "require_target_environment",
     "sanitize_audit_details",
+    "sanitize_csv_cell",
     "validate_target_environment",
 ]

@@ -26,7 +26,22 @@ from platform_ui.theme import (
     normalize_brand_profile,
     set_theme_mode,
 )
-from platform_ui.tokens import ALLOWED_THEME_MODES
+from platform_ui.tokens import ALLOWED_THEME_MODES, sanitize_logo_url
+
+_JS_ESCAPE_TABLE = str.maketrans(
+    {
+        "<": "\\u003c",
+        ">": "\\u003e",
+        "&": "\\u0026",
+        "\u2028": "\\u2028",
+        "\u2029": "\\u2029",
+    }
+)
+
+
+def _safe_js_json(value: Any) -> str:
+    """Serialize ``value`` as JSON safe for inline HTML ``<script>`` blocks."""
+    return _json.dumps(value).translate(_JS_ESCAPE_TABLE)
 
 MS_LOGO_RAW_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 23 23" fill="none">
   <rect x="1" y="1" width="10" height="10" fill="#F25022"/>
@@ -77,9 +92,9 @@ def build_header_observer_js(
         else ""
     )
     title_stmt = (
-        f"var __expectedTitle = {_json.dumps(str(page_title))};\n"
+        f"var __expectedTitle = {_safe_js_json(str(page_title))};\n"
         f"  window.__platformExpectedTitle = __expectedTitle;\n"
-        f"  if (parentDoc) {{ parentDoc.title = {_json.dumps(str(page_title))}; }}\n"
+        f"  if (parentDoc) {{ parentDoc.title = {_safe_js_json(str(page_title))}; }}\n"
         if page_title
         else "  window.__platformExpectedTitle = null;\n"
     )
@@ -635,16 +650,19 @@ def build_brand_hero_mark_html(
 ) -> str:
     """Return escaped HTML for the sign-in hero brand mark (custom uploaded logo or wordmark SVG)."""
     if brand_profile:
-        logo_url = str(brand_profile.get("logo_url") or "").strip()
-        if logo_url and logo_url != "/logo-mark.svg" and (
-            logo_url.startswith("/") or logo_url.startswith("http")
-        ):
-            alt_key = "logo_alt_fr" if locale == "fr" else "logo_alt_en"
-            alt_text = str(brand_profile.get(alt_key) or brand_profile.get("logo_alt_en") or title)
-            return (
-                f'<img src="{_html.escape(logo_url, quote=True)}" alt="{_html.escape(alt_text, quote=True)}" '
-                'style="height:44px;max-width:240px;object-fit:contain;margin-bottom:16px;" />'
-            )
+        raw_logo_url = str(brand_profile.get("logo_url") or "").strip()
+        if raw_logo_url and raw_logo_url != "/logo-mark.svg":
+            try:
+                logo_url = sanitize_logo_url(raw_logo_url)
+            except ValueError:
+                logo_url = ""
+            if logo_url:
+                alt_key = "logo_alt_fr" if locale == "fr" else "logo_alt_en"
+                alt_text = str(brand_profile.get(alt_key) or brand_profile.get("logo_alt_en") or title)
+                return (
+                    f'<img src="{_html.escape(logo_url, quote=True)}" alt="{_html.escape(alt_text, quote=True)}" '
+                    'style="height:44px;max-width:240px;object-fit:contain;margin-bottom:16px;" />'
+                )
     return build_wordmark_svg(title)
 
 

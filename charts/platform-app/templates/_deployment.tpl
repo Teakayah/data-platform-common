@@ -147,7 +147,8 @@ spec:
             {{- end }}
       volumes:
         - name: tmp-dir
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 256Mi
         {{- if .Values.persistence.enabled }}
         - name: data-volume
           persistentVolumeClaim:

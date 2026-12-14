@@ -7,6 +7,7 @@ from platform_core.admin import (
     ServiceStatus,
     require_target_environment,
     sanitize_audit_details,
+    sanitize_csv_cell,
     validate_target_environment,
 )
 from platform_core.auth import (
@@ -20,6 +21,7 @@ from platform_core.auth import (
     check_user_roles,
     entra_groups_cache_key,
     flush_entra_groups_cache,
+    get_entra_groups_epoch,
     require_roles,
     resolve_mock_persona,
     safe_external_href,
@@ -109,6 +111,7 @@ __all__ = [
     "flush_entra_groups_cache",
     "get_api_audience",
     "get_client_id",
+    "get_entra_groups_epoch",
     "get_environment",
     "get_redis_client",
     "get_redis_url",
@@ -130,6 +133,7 @@ __all__ = [
     "run_with_snapshot_reload",
     "safe_external_href",
     "sanitize_audit_details",
+    "sanitize_csv_cell",
     "sanitize_return_to",
     "set_theme_cookie",
     "utc_now_iso",

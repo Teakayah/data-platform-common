@@ -116,6 +116,14 @@
             "enabled": { "type": "boolean" },
             "cookieName": { "type": "string" }
           }
+        },
+        "annotations": {
+          "type": "object",
+          "propertyNames": {
+            "not": {
+              "pattern": "^nginx\\.ingress\\.kubernetes\\.io/.*-snippet$"
+            }
+          }
         }
       }
     }

@@ -637,16 +637,22 @@ class RedisMSALSessionManager:
         return hmac.compare_digest(expected, token)
 
 
-def entra_groups_cache_key(redis_client: RedisClient | None, tenant_id: str, oid: str) -> str:
-    """Return the versioned Redis cache key for ``(tenant_id, oid)`` Entra group memberships."""
+def get_entra_groups_epoch(redis_client: RedisClient | None, tenant_id: str) -> int:
+    """Return the active Entra ID groups cache epoch for ``tenant_id``."""
     epoch = 0
     if redis_client is not None:
         raw_epoch = redis_client.get(f"entra:groups:epoch:{tenant_id}")
         if raw_epoch:
             try:
-                epoch = int(raw_epoch)
+                epoch = max(0, int(raw_epoch))
             except (TypeError, ValueError):
                 epoch = 0
+    return epoch
+
+
+def entra_groups_cache_key(redis_client: RedisClient | None, tenant_id: str, oid: str) -> str:
+    """Return the versioned Redis cache key for ``(tenant_id, oid)`` Entra group memberships."""
+    epoch = get_entra_groups_epoch(redis_client, tenant_id)
     if epoch > 0:
         return f"entra:groups:{tenant_id}:v{epoch}:{oid}"
     return f"entra:groups:{tenant_id}:{oid}"
