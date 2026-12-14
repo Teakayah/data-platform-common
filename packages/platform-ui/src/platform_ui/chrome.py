@@ -26,7 +26,7 @@ from platform_ui.theme import (
     normalize_brand_profile,
     set_theme_mode,
 )
-from platform_ui.tokens import ALLOWED_THEME_MODES, sanitize_logo_url
+from platform_ui.tokens import ALLOWED_THEME_MODES, THEME_SELECTOR_MODES, sanitize_logo_url
 
 _JS_ESCAPE_TABLE = str.maketrans(
     {
@@ -76,7 +76,7 @@ def format_brand_title(app_name: str, brand_profile: Mapping[str, Any] | None = 
 
 
 def build_header_observer_js(
-    theme_mode: str = "system",
+    theme_mode: str = "light",
     *,
     locale: str = "en",
     page_title: str | None = None,
@@ -88,6 +88,7 @@ def build_header_observer_js(
     safe_locale = "fr" if str(locale).strip().lower() == "fr" else "en"
     cookie_stmt = (
         f'if (parentDoc) {{ parentDoc.cookie = "platform_theme_mode={safe_mode}; path=/; SameSite=Lax; max-age=31536000"; }}'
+        f' try {{ if (parentWin && parentWin.localStorage) {{ parentWin.localStorage.setItem("platform_theme_mode", "{safe_mode}"); }} }} catch (e) {{}}'
         if persist_cookie
         else ""
     )
@@ -132,6 +133,8 @@ def build_header_observer_js(
 (function() {{
   var parentDoc = document;
   try {{ if (window.parent && window.parent.document) {{ parentDoc = window.parent.document; }} }} catch (e) {{}}
+  var parentWin = null;
+  try {{ parentWin = window.parent || null; }} catch (e) {{}}
   var root = parentDoc ? parentDoc.documentElement : document.documentElement;
   if (root) {{
     root.setAttribute("data-theme", "{safe_mode}");
@@ -140,8 +143,35 @@ def build_header_observer_js(
   try {{ {cookie_stmt} }} catch (e) {{}}
   {title_stmt}
   {shortcut_stmt}
-  var parentWin = null;
-  try {{ parentWin = window.parent || null; }} catch (e) {{}}
+  if (parentWin && !parentWin.__platformThemeSyncBound) {{
+    var _themeKey = ["platform", "theme", "mode"].join("_");
+    var _applySyncedTheme = function(nextMode) {{
+      if (nextMode !== "light" && nextMode !== "dark") {{ return; }}
+      var curRoot = parentDoc ? parentDoc.documentElement : document.documentElement;
+      if (curRoot && curRoot.getAttribute("data-theme") !== nextMode) {{
+        curRoot.setAttribute("data-theme", nextMode);
+      }}
+    }};
+    parentWin.addEventListener("storage", function(ev) {{
+      if (ev && ev.key === _themeKey) {{
+        _applySyncedTheme(String(ev.newValue || "").trim().toLowerCase());
+      }}
+    }});
+    if (parentDoc) {{
+      parentDoc.addEventListener("visibilitychange", function() {{
+        if (parentDoc.visibilityState !== "visible") {{ return; }}
+        var parts = (parentDoc.cookie || "").split(";");
+        for (var i = 0; i < parts.length; i++) {{
+          var item = parts[i].trim();
+          if (item.indexOf(_themeKey + "=") === 0) {{
+            _applySyncedTheme(item.slice(_themeKey.length + 1).trim().toLowerCase());
+            break;
+          }}
+        }}
+      }});
+    }}
+    parentWin.__platformThemeSyncBound = true;
+  }}
   if (window.__platformHeaderObserver) {{
     try {{ window.__platformHeaderObserver.disconnect(); }} catch (e) {{}}
     window.__platformHeaderObserver = null;
@@ -278,11 +308,12 @@ def _render_header_controls(
                         on_locale_change(choice)
 
         with st.container(key="platform_theme", horizontal=True, width="content", gap=None):
-            for mode in ALLOWED_THEME_MODES:
+            active_selector_theme = resolved_theme if resolved_theme in THEME_SELECTOR_MODES else "light"
+            for mode in THEME_SELECTOR_MODES:
                 if st.button(
                     t(f"theme.{mode}", locale=locale),
                     key=f"platform_theme_{mode}",
-                    type="primary" if resolved_theme == mode else "secondary",
+                    type="primary" if active_selector_theme == mode else "secondary",
                 ):
                     selected_theme = set_theme_mode(mode, preferences=theme_preferences)
                     if on_theme_change is not None:

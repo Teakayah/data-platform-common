@@ -40,7 +40,7 @@ DEFAULT_BRAND_PROFILE: dict[str, Any] = {
     "logo_url": "/logo-mark.svg",
     "logo_alt_en": "Company logo",
     "logo_alt_fr": "Logo de l'entreprise",
-    "default_theme_mode": "system",
+    "default_theme_mode": "light",
     "light_tokens": dict(DEFAULT_LIGHT_TOKENS),
     "dark_tokens": dict(DEFAULT_DARK_TOKENS),
     "published_by": "system",
@@ -97,9 +97,9 @@ def _write_session_theme(mode: str, *, explicit: bool | None = None) -> None:
         pass
 
 
-def get_theme_mode(default: str = "system", *, preferences: ThemePreferences | None = None) -> str:
+def get_theme_mode(default: str = "light", *, preferences: ThemePreferences | None = None) -> str:
     """Resolve the signed-in preference, using browser state as a fallback."""
-    fallback = _normalize_theme_choice(default) or "system"
+    fallback = _normalize_theme_choice(default) or "light"
     session_mode, is_explicit = _read_session_theme()
     saved_mode = _normalize_theme_choice(preferences.load()) if preferences is not None else None
     cookie_mode = _read_cookie_theme_mode()
@@ -219,9 +219,9 @@ def normalize_brand_profile(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     if not raw:
         return dict(DEFAULT_BRAND_PROFILE)
 
-    default_mode = str(raw.get("default_theme_mode") or "system").strip().lower()
+    default_mode = str(raw.get("default_theme_mode") or "light").strip().lower()
     if default_mode not in ALLOWED_THEME_MODES:
-        default_mode = "system"
+        default_mode = "light"
 
     try:
         logo_url = sanitize_logo_url(str(raw.get("logo_url") or DEFAULT_BRAND_PROFILE["logo_url"]))
@@ -282,11 +282,17 @@ def build_theme_css(
             "}\n"
         )
 
-    mode = theme_mode if theme_mode in ALLOWED_THEME_MODES else "system"
+    mode = theme_mode if theme_mode in ALLOWED_THEME_MODES else "light"
     if mode == "dark":
-        theme_blocks = f":root, :root[data-theme] {{\n{dark_vars}\n  color-scheme: dark;\n}}"
+        theme_blocks = (
+            f":root, :root[data-theme=\"dark\"] {{\n{dark_vars}\n  color-scheme: dark;\n}}\n"
+            f":root[data-theme=\"light\"] {{\n{light_vars}\n  color-scheme: light;\n}}"
+        )
     elif mode == "light":
-        theme_blocks = f":root, :root[data-theme] {{\n{light_vars}\n  color-scheme: light;\n}}"
+        theme_blocks = (
+            f":root, :root[data-theme=\"light\"] {{\n{light_vars}\n  color-scheme: light;\n}}\n"
+            f":root[data-theme=\"dark\"] {{\n{dark_vars}\n  color-scheme: dark;\n}}"
+        )
     else:
         theme_blocks = (
             f":root, :root[data-theme=\"system\"] {{\n{light_vars}\n  color-scheme: light;\n}}\n"

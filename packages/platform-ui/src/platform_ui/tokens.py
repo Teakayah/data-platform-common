@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 MAX_LOGO_BYTES = 256 * 1024  # 256 KB
 ALLOWED_THEME_MODES = ("system", "light", "dark")
+THEME_SELECTOR_MODES: tuple[str, ...] = ("light", "dark")
 
 TOKEN_KEYS: tuple[str, ...] = (
     "paper",
@@ -254,6 +255,7 @@ __all__ = [
     "DEFAULT_DARK_TOKENS",
     "DEFAULT_LIGHT_TOKENS",
     "MAX_LOGO_BYTES",
+    "THEME_SELECTOR_MODES",
     "TOKEN_KEYS",
     "contrast_ratio",
     "normalize_tokens",

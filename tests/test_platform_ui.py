@@ -312,14 +312,14 @@ def test_theme_persistence_across_signin_signout_css_and_cookie() -> None:
     from platform_ui.theme import build_theme_css
 
     dark_css = build_theme_css(theme_mode="dark", airgapped=True)
-    assert ":root, :root[data-theme] {" in dark_css
+    assert ':root, :root[data-theme="dark"] {' in dark_css
     assert "--paper: #161412;" in dark_css
-    assert ':root[data-theme="light"] {' not in dark_css
+    assert ':root[data-theme="light"] {' in dark_css
 
     light_css = build_theme_css(theme_mode="light", airgapped=True)
-    assert ":root, :root[data-theme] {" in light_css
+    assert ':root, :root[data-theme="light"] {' in light_css
     assert "--paper: #FAF7F0;" in light_css
-    assert ':root[data-theme="dark"] {' not in light_css
+    assert ':root[data-theme="dark"] {' in light_css
 
     js = build_header_observer_js("dark")
     assert "platform_theme_mode=dark" in js
@@ -358,7 +358,10 @@ def test_theme_persistence_across_signin_signout_css_and_cookie() -> None:
     at = AppTest.from_function(theme_flow_script)
     at.run()
     assert not at.exception
-    assert at.session_state["resolved_theme"] == "system"
+    assert at.session_state["resolved_theme"] == "light"
+    btn_keys = {b.key for b in at.button if b.key}
+    assert {"platform_theme_light", "platform_theme_dark"}.issubset(btn_keys)
+    assert "platform_theme_system" not in btn_keys
 
     # Pick dark on sign-in -> must survive signing in and persist to preference store
     at.button(key="platform_theme_dark").click().run()
@@ -670,8 +673,16 @@ def test_consistent_brand_titles_and_cross_app_theme_following(monkeypatch) -> N
 
     guarded_js = build_header_observer_js("light", persist_cookie=False)
     assert "platform_theme_mode=" not in guarded_js
-    persisted_js = build_header_observer_js("light", persist_cookie=True)
-    assert "platform_theme_mode=light" in persisted_js
+    persisted_js = build_header_observer_js("dark", persist_cookie=True)
+    assert "platform_theme_mode=dark" in persisted_js
+    assert 'localStorage.setItem("platform_theme_mode", "dark")' in persisted_js
+    assert "__platformThemeSyncBound" in persisted_js
+    assert "visibilitychange" in persisted_js
+    assert '"storage"' in persisted_js
+    dual_css = build_theme_css(DEFAULT_BRAND_PROFILE, theme_mode="light", airgapped=True)
+    assert ':root[data-theme="light"]' in dual_css
+    assert ':root[data-theme="dark"]' in dual_css
+    assert "prefers-color-scheme" not in dual_css
 
     fake_session: dict[str, object] = {}
     fake_qp: dict[str, str] = {"theme": "light"}
