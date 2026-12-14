@@ -6,6 +6,7 @@ import ast
 import re
 import time
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -148,6 +149,12 @@ def set_theme_mode(mode: str, *, preferences: ThemePreferences | None = None) ->
     return normalized
 
 
+@lru_cache(maxsize=16)
+def _read_css_file(path_str: str) -> str:
+    """Cache static CSS assets in memory to avoid synchronous disk I/O per Streamlit rerun."""
+    return Path(path_str).read_text(encoding="utf-8")
+
+
 class BrandProfileClient:
     """TTL-cached consumer for Portal ``GET /api/v1/brand/active`` with graceful default fallback."""
 
@@ -156,15 +163,18 @@ class BrandProfileClient:
         portal_base_url: str = "",
         *,
         ttl_seconds: float = 60.0,
+        error_ttl_seconds: float = 15.0,
         timeout_seconds: float = 3.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.portal_base_url = portal_base_url.rstrip("/")
         self.ttl_seconds = ttl_seconds
+        self.error_ttl_seconds = error_ttl_seconds
         self.timeout_seconds = timeout_seconds
         self._transport = transport
         self._cached_profile: dict[str, Any] | None = None
         self._cached_at: float = 0.0
+        self._failed_until: float = 0.0
 
     def get_active_profile(self, *, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -174,6 +184,8 @@ class BrandProfileClient:
             and (now - self._cached_at) < self.ttl_seconds
         ):
             return dict(self._cached_profile)
+        if not force_refresh and now < self._failed_until:
+            return dict(self._cached_profile or DEFAULT_BRAND_PROFILE)
 
         if not self.portal_base_url and self._transport is None:
             return dict(DEFAULT_BRAND_PROFILE)
@@ -192,8 +204,11 @@ class BrandProfileClient:
             normalized = normalize_brand_profile(payload)
             self._cached_profile = normalized
             self._cached_at = time.monotonic()
+            self._failed_until = 0.0
             return dict(normalized)
         except Exception:
+            if self.error_ttl_seconds > 0:
+                self._failed_until = time.monotonic() + self.error_ttl_seconds
             if self._cached_profile is not None:
                 return dict(self._cached_profile)
             return dict(DEFAULT_BRAND_PROFILE)
@@ -256,7 +271,7 @@ def build_theme_css(
 
     use_airgapped = is_airgapped_mode() if airgapped is None else airgapped
     if use_airgapped:
-        font_block = FONTS_CSS_PATH.read_text(encoding="utf-8")
+        font_block = _read_css_file(str(FONTS_CSS_PATH))
     else:
         font_block = (
             f"{GOOGLE_FONTS_IMPORT}\n"
@@ -298,7 +313,7 @@ def build_theme_css(
         "  border-radius: 0;\n"
         "  padding: 16px;\n"
         "}\n"
-        f"{EDITORIAL_CSS_PATH.read_text(encoding='utf-8')}\n"
+        f"{_read_css_file(str(EDITORIAL_CSS_PATH))}\n"
         "</style>"
     )
 
@@ -320,7 +335,7 @@ def inject_theme_css(
         airgapped=airgapped,
     )
     if app_stylesheet is not None:
-        css = f'{css}\n<style>{app_stylesheet.read_text(encoding="utf-8")}</style>'
+        css = f'{css}\n<style>{_read_css_file(str(app_stylesheet))}</style>'
     # Streamlit's st.html sanitizer strips style tags in the pinned frontend.
     # This Markdown contains only bundled CSS and normalized theme color tokens.
     with st.container(key="platform_theme_styles"):

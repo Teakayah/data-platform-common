@@ -140,15 +140,21 @@ def build_header_observer_js(
   try {{ {cookie_stmt} }} catch (e) {{}}
   {title_stmt}
   {shortcut_stmt}
+  var parentWin = null;
+  try {{ parentWin = window.parent || null; }} catch (e) {{}}
   if (window.__platformHeaderObserver) {{
     try {{ window.__platformHeaderObserver.disconnect(); }} catch (e) {{}}
     window.__platformHeaderObserver = null;
+  }}
+  if (parentWin && parentWin.__platformHeaderObserver) {{
+    try {{ parentWin.__platformHeaderObserver.disconnect(); }} catch (e) {{}}
+    parentWin.__platformHeaderObserver = null;
   }}
   var target = parentDoc ? parentDoc.body : document.body;
   if (!target || typeof MutationObserver === "undefined") {{
     return;
   }}
-  var observer = new MutationObserver(function() {{
+  var syncHeaderDom = function() {{
     if (parentDoc && window.__platformExpectedTitle && parentDoc.title !== window.__platformExpectedTitle) {{
       parentDoc.title = window.__platformExpectedTitle;
     }}
@@ -162,9 +168,24 @@ def build_header_observer_js(
         }}
       }}
     }});
-  }});
+  }};
+  var __pending = false;
+  var scheduleSync = function() {{
+    if (__pending) {{ return; }}
+    __pending = true;
+    var raf = (parentWin && parentWin.requestAnimationFrame) || window.requestAnimationFrame;
+    if (typeof raf === "function") {{
+      raf(function() {{ __pending = false; syncHeaderDom(); }});
+    }} else {{
+      setTimeout(function() {{ __pending = false; syncHeaderDom(); }}, 50);
+    }}
+  }};
+  var observer = new MutationObserver(scheduleSync);
   observer.observe(target, {{ childList: true, subtree: true }});
   window.__platformHeaderObserver = observer;
+  if (parentWin) {{
+    parentWin.__platformHeaderObserver = observer;
+  }}
 }})();
 </script>"""
 

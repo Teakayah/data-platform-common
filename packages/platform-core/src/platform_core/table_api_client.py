@@ -49,21 +49,42 @@ def clear_published_apis_cache() -> None:
         _PUBLISHED_APIS_CACHE.clear()
 
 
+def _write_cache_entry(
+    key: tuple[str, str],
+    payload: dict[str, dict[str, Any]],
+    ttl_seconds: float,
+) -> None:
+    write_now = time.monotonic()
+    with _CACHE_LOCK:
+        expired = [k for k, (exp, _) in _PUBLISHED_APIS_CACHE.items() if write_now >= exp]
+        for k in expired:
+            _PUBLISHED_APIS_CACHE.pop(k, None)
+        _PUBLISHED_APIS_CACHE.pop(key, None)
+        while len(_PUBLISHED_APIS_CACHE) >= _MAX_CACHE_ENTRIES:
+            oldest_key = next(iter(_PUBLISHED_APIS_CACHE))
+            _PUBLISHED_APIS_CACHE.pop(oldest_key, None)
+        _PUBLISHED_APIS_CACHE[key] = (write_now + ttl_seconds, dict(payload))
+
+
 def fetch_authorized_published_apis(
     *,
     bearer_token: str | None = None,
     base_url: str | None = None,
     timeout: float = 2.0,
     ttl_seconds: float = 60.0,
+    error_ttl_seconds: float = 0.0,
+    require_token: bool = False,
     force_refresh: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Fetch approved datasets visible to the caller's Entra ID groups.
 
     Uses an in-memory TTL cache keyed by ``(base_url, sha256(token))`` and fails
-    open to ``{}`` without caching transient failures.
+    open to ``{}``, with optional negative backoff via ``error_ttl_seconds``.
     """
     resolved = (base_url if base_url is not None else get_table_api_base_url()).strip().rstrip("/")
     if not resolved:
+        return {}
+    if require_token and not _resolve_bearer_token(bearer_token):
         return {}
 
     key = _cache_key(resolved, bearer_token)
@@ -84,9 +105,13 @@ def fetch_authorized_published_apis(
             timeout=timeout,
         )
         if resp.status_code != 200:
+            if ttl_seconds > 0 and error_ttl_seconds > 0:
+                _write_cache_entry(key, {}, error_ttl_seconds)
             return {}
         data = resp.json()
         if not isinstance(data, list):
+            if ttl_seconds > 0 and error_ttl_seconds > 0:
+                _write_cache_entry(key, {}, error_ttl_seconds)
             return {}
         mapped = {
             str(item["dataset_id"]): item
@@ -94,22 +119,17 @@ def fetch_authorized_published_apis(
             if isinstance(item, dict) and item.get("dataset_id")
         }
     except httpx.HTTPError:
+        if ttl_seconds > 0 and error_ttl_seconds > 0:
+            _write_cache_entry(key, {}, error_ttl_seconds)
         return {}
     except Exception as exc:
         logger.debug("Table Data API lookup skipped (%s)", type(exc).__name__)
+        if ttl_seconds > 0 and error_ttl_seconds > 0:
+            _write_cache_entry(key, {}, error_ttl_seconds)
         return {}
 
     if ttl_seconds > 0:
-        write_now = time.monotonic()
-        with _CACHE_LOCK:
-            expired = [k for k, (exp, _) in _PUBLISHED_APIS_CACHE.items() if write_now >= exp]
-            for k in expired:
-                _PUBLISHED_APIS_CACHE.pop(k, None)
-            _PUBLISHED_APIS_CACHE.pop(key, None)
-            while len(_PUBLISHED_APIS_CACHE) >= _MAX_CACHE_ENTRIES:
-                oldest_key = next(iter(_PUBLISHED_APIS_CACHE))
-                _PUBLISHED_APIS_CACHE.pop(oldest_key, None)
-            _PUBLISHED_APIS_CACHE[key] = (write_now + ttl_seconds, dict(mapped))
+        _write_cache_entry(key, mapped, ttl_seconds)
     return mapped
 
 
