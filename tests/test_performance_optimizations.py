@@ -20,11 +20,16 @@ def test_table_api_client_require_token_and_error_backoff(monkeypatch):
 
     monkeypatch.setattr(table_api_client.httpx, "get", fake_get)
 
+    assert table_api_client.fetch_authorized_published_apis(
+        bearer_token="tok-1", base_url="http://api.local",
+    ) == {}
+    assert calls["n"] == 0
+
     # require_token=True short-circuits without any HTTP call when token is absent
     assert (
         table_api_client.fetch_authorized_published_apis(
             bearer_token=None,
-            base_url="http://api.local",
+            base_url="https://api.local",
             require_token=True,
         )
         == {}
@@ -35,7 +40,7 @@ def test_table_api_client_require_token_and_error_backoff(monkeypatch):
     assert (
         table_api_client.fetch_authorized_published_apis(
             bearer_token="tok-1",
-            base_url="http://api.local",
+            base_url="https://api.local",
             require_token=True,
             error_ttl_seconds=15.0,
         )
@@ -44,7 +49,7 @@ def test_table_api_client_require_token_and_error_backoff(monkeypatch):
     assert (
         table_api_client.fetch_authorized_published_apis(
             bearer_token="tok-1",
-            base_url="http://api.local",
+            base_url="https://api.local",
             require_token=True,
             error_ttl_seconds=15.0,
         )
@@ -55,7 +60,7 @@ def test_table_api_client_require_token_and_error_backoff(monkeypatch):
     now[0] = 116.0
     table_api_client.fetch_authorized_published_apis(
         bearer_token="tok-1",
-        base_url="http://api.local",
+        base_url="https://api.local",
         require_token=True,
         error_ttl_seconds=15.0,
     )

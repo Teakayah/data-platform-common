@@ -15,7 +15,7 @@ spec:
     {{- include "platform-app.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: {{ $component }}
   ports:
-    - name: http
+    - name: {{ ternary "http" "https" (eq .Values.environment "development") }}
       port: {{ default 8000 .Values.service.port }}
       targetPort: {{ default 8000 .Values.service.targetPort }}
       protocol: TCP

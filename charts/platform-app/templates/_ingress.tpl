@@ -10,6 +10,7 @@ metadata:
     {{- include "platform-app.labels" . | nindent 4 }}
     app.kubernetes.io/component: ingress
   annotations:
+    {{- include "platform-app.upstreamTLS" . | nindent 4 }}
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-buffering: "off"

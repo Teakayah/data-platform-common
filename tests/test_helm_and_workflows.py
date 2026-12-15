@@ -177,7 +177,7 @@ def test_platform_chart_renders_as_dependency(tmp_path: Path) -> None:
     netpols = [item for item in manifests if item["kind"] == "NetworkPolicy"]
     network = next(np for np in netpols if not np["metadata"]["name"].endswith("-api"))
     sources = network["spec"]["ingress"][0]["from"]
-    assert {source["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] for source in sources} == {"platform", "ingress-nginx"}
+    assert {source["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] for source in sources} == {"ingress-nginx"}
     api_netpol = next(np for np in netpols if np["metadata"]["name"].endswith("-api"))
     api_sources = api_netpol["spec"]["ingress"][0]["from"]
     assert any(

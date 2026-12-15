@@ -48,3 +48,20 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "%s:%s" .repository (default "latest" .tag) -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "platform-app.upstreamTLS" -}}
+{{- if ne .Values.environment "development" -}}
+{{- if not .Values.ingress.tls.enabled }}{{ fail "Ingress TLS is required outside development" }}{{ end -}}
+{{- range $key, $_ := .Values.ingress.annotations -}}
+{{- if or (hasPrefix "nginx.ingress.kubernetes.io/proxy-ssl-" $key) (eq $key "nginx.ingress.kubernetes.io/backend-protocol") -}}
+{{- fail (printf "%s is managed by the platform chart" $key) -}}
+{{- end -}}
+{{- end -}}
+nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
+nginx.ingress.kubernetes.io/proxy-ssl-verify: "on"
+nginx.ingress.kubernetes.io/proxy-ssl-server-name: "on"
+nginx.ingress.kubernetes.io/proxy-ssl-verify-depth: "3"
+nginx.ingress.kubernetes.io/proxy-ssl-name: "{{ include "platform-app.fullname" . }}-backend"
+nginx.ingress.kubernetes.io/proxy-ssl-secret: "{{ .Release.Namespace }}/{{ default "platform-upstream-ca" .Values.ingress.upstreamCASecret }}"
+{{- end -}}
+{{- end -}}

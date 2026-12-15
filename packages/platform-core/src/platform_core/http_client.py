@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import ssl
 from contextvars import ContextVar
 from typing import Any
 
@@ -11,6 +13,11 @@ correlation_id_var: ContextVar[str | None] = ContextVar("platform_correlation_id
 
 CORRELATION_HEADER = "X-Correlation-ID"
 DEFAULT_TIMEOUT_SECONDS = 10.0
+
+
+def service_tls_context() -> ssl.SSLContext:
+    """Honor a mounted CA bundle without inheriting proxy or client credentials."""
+    return ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or None)
 
 
 def _build_default_headers(

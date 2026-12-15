@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from platform_core.config import is_mock_auth_enabled
+from platform_core.config import get_environment, is_mock_auth_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,7 @@ def fetch_authorized_published_apis(
     open to ``{}``, with optional negative backoff via ``error_ttl_seconds``.
     """
     resolved = (base_url if base_url is not None else get_table_api_base_url()).strip().rstrip("/")
-    if not resolved:
+    if not resolved or (get_environment() != "development" and not resolved.startswith("https://")):
         return {}
     if require_token and not _resolve_bearer_token(bearer_token):
         return {}
@@ -146,7 +146,7 @@ def request_api_publication(
 ) -> tuple[bool, str]:
     """Submit a self-service API publication request (creates a pending draft policy)."""
     resolved = (base_url if base_url is not None else get_table_api_base_url()).strip().rstrip("/")
-    if not resolved:
+    if not resolved or (get_environment() != "development" and not resolved.startswith("https://")):
         return False, "TABLE_DATA_API_URL is not configured."
     payload: dict[str, Any] = {
         "catalog": catalog,

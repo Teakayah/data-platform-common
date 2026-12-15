@@ -1,5 +1,12 @@
 {{- define "platform-app.networkpolicy" -}}
-{{- if .Values.networkPolicy.enabled -}}
+{{- $policy := .Values.networkPolicy -}}
+{{- $dev := eq .Values.environment "development" -}}
+{{- $component := default "app" .component -}}
+{{- if and (not $dev) (not $policy.enabled) }}{{ fail "NetworkPolicy is required outside development" }}{{ end -}}
+{{- if and (not $dev) (or $policy.egressPorts $policy.egressCidrs) }}
+{{- fail "Replace legacy egressPorts/egressCidrs with networkPolicy.componentPeers or httpsCidrs" }}
+{{- end -}}
+{{- if $policy.enabled -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -17,7 +24,8 @@ spec:
   policyTypes:
     - Ingress
     - Egress
-  {{- if .denyIngress }}
+  {{- $clients := ternary $policy.apiClients (list) (eq $component "api") }}
+  {{- if or .denyIngress (and (not $dev) (not .allowedIngressComponents) (not $clients) (not .Values.ingress.enabled)) }}
   ingress: []
   {{- else }}
   ingress:
@@ -29,15 +37,25 @@ spec:
               {{- include "platform-app.selectorLabels" $ | nindent 14 }}
               app.kubernetes.io/component: {{ $comp }}
         {{- end }}
-        {{- else }}
+        {{- else if $dev }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Release.Namespace }}
         {{- end }}
-        {{- if and .Values.ingress.enabled (ne .Values.ingress.controllerNamespace .Release.Namespace) }}
+        {{- range $client := $clients }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ required "apiClients requires name" $client.name | quote }}
+              app.kubernetes.io/instance: {{ default $.Release.Name $client.release | quote }}
+              app.kubernetes.io/component: {{ required "apiClients requires component" $client.component | quote }}
+        {{- end }}
+        {{- if .Values.ingress.enabled }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Values.ingress.controllerNamespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml (default (dict "app.kubernetes.io/component" "controller") $policy.controllerPodLabels) | nindent 14 }}
         {{- end }}
       ports:
         - protocol: TCP
@@ -58,25 +76,82 @@ spec:
         - protocol: TCP
           port: 53
     {{- end }}
-    {{- range $peer := .Values.networkPolicy.egressPeers }}
+    {{- with .localApiPort }}
     - to:
-        {{- toYaml $peer.to | nindent 8 }}
-      {{- with $peer.ports }}
+        - podSelector:
+            matchLabels:
+              {{- include "platform-app.selectorLabels" $ | nindent 14 }}
+              app.kubernetes.io/component: api
       ports:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        - protocol: TCP
+          port: {{ . }}
     {{- end }}
-    {{- range $p := .Values.networkPolicy.egressPorts }}
-    - {{- with $.Values.networkPolicy.egressCidrs }}
-      to:
+    {{- range $target := $policy.apiTargets }}
+    {{- if has $component (required "apiTargets requires components" $target.components) }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ required "apiTargets requires name" $target.name | quote }}
+              app.kubernetes.io/instance: {{ default $.Release.Name $target.release | quote }}
+              app.kubernetes.io/component: api
+      ports:
+        - protocol: TCP
+          port: {{ required "apiTargets requires port" $target.port }}
+    {{- end }}
+    {{- end }}
+    {{- if ne $component "sync-job" }}
+    - to:
+        {{- if $policy.redisCidrs }}
+        {{- range $cidr := $policy.redisCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+        {{- else }}
+        - podSelector:
+            matchLabels:
+              {{- if .Values.redis.enabled }}
+              {{- include "platform-app.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: redis
+              {{- else }}
+              {{- toYaml (default (dict "app.kubernetes.io/name" "redis") $policy.redisPodLabels) | nindent 14 }}
+              {{- end }}
+          {{- with $policy.redisNamespace }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+          {{- end }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ default 6379 .Values.redis.port }}
+    {{- end }}
+    {{- if $dev }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+      ports:
+        {{- range $port := list 6379 8000 8010 8080 8090 }}
+        - protocol: TCP
+          port: {{ $port }}
+        {{- end }}
+    {{- end }}
+    {{- with $policy.httpsCidrs }}
+    - to:
         {{- range $cidr := . }}
         - ipBlock:
             cidr: {{ $cidr | quote }}
         {{- end }}
-      {{- end }}
       ports:
         - protocol: TCP
-          port: {{ $p }}
+          port: 443
+    {{- end }}
+    {{- $extra := get (default dict $policy.componentPeers) $component | default list }}
+    {{- range $peer := concat (default list $policy.egressPeers) $extra }}
+    - to:
+        {{- toYaml (required "egress peer requires destinations" $peer.to) | nindent 8 }}
+      ports:
+        {{- toYaml (required "egress peer requires ports" $peer.ports) | nindent 8 }}
     {{- end }}
 {{- end -}}
 {{- end -}}
