@@ -119,12 +119,18 @@ def test_multi_replica_write_behind_sync_dlq_and_ro_snapshot_rebuild(tmp_path: P
     )
     with pytest.raises(SnapshotOutOfDate):
         outbox_b.read_merged("datasets", replica_b_db.read_table("datasets"), "id")
+    with pytest.raises(SnapshotOutOfDate):
+        outbox_b.read_overlays(["missing", "datasets"], snapshot_generation=0)
     replica_b_db.swap_snapshot(snapshot_v2)
 
     assert rebuild.table_counts["datasets"] == 2  # t1 and t3
     assert rebuild.pruned_counts["datasets"] == 3  # t1, t2 tombstone, t3 pruned; t4 preserved!
     assert "t4" in redis_client.hgetall("overlay:datasets")
     assert "t1" not in redis_client.hgetall("overlay:datasets")
+    assert outbox_b.read_overlays(["missing", "datasets"], snapshot_generation=rebuild.generation) == {
+        "missing": {},
+        "datasets": {"t4": {"id": "t4", "name": "PostWatermark", "owner": "it"}},
+    }
 
     rows, generation = replica_b_db.read_table_with_generation("datasets")
     final_b = outbox_b.read_merged("datasets", rows, "id", snapshot_generation=generation)
@@ -138,11 +144,23 @@ def test_multi_replica_write_behind_sync_dlq_and_ro_snapshot_rebuild(tmp_path: P
     build_snapshot_db(same_path, {"items": [{"id": "a"}]}, "2026-12-01T10:00:00+00:00")
     mgr = ReadOnlyDuckDBManager(same_path)
     assert mgr.read_table("items") == [{"id": "a"}]
-    build_snapshot_db(same_path, {"items": [{"id": "b"}]}, "2026-12-01T10:05:00+00:00")
+    with mgr.snapshot_read() as previous_version:
+        assert mgr.table_columns("items") == {"id"}
+        assert mgr.table_columns("additional") == set()
+    build_snapshot_db(
+        same_path, {"items": [{"id": "b", "label": "latest"}], "additional": [{"key": "x"}]},
+        "2026-12-01T10:05:00+00:00",
+    )
     mgr.swap_snapshot(same_path)
-    assert mgr.read_table("items") == [{"id": "b"}]
+    with mgr.snapshot_read() as current_version:
+        assert current_version[0] == previous_version[0]
+        assert current_version != previous_version
+        assert mgr.table_columns("items") == {"id", "label"}
+        assert mgr.table_columns("additional") == {"key"}
+        assert mgr.read_table("items") == [{"id": "b", "label": "latest"}]
     assert mgr.watermark_iso == "2026-12-01T10:05:00+00:00"
     mgr.close()
+    assert mgr.table_columns("items") == set()
 
 
 def test_sync_worker_moves_poison_row_to_dlq() -> None:

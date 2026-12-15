@@ -1,5 +1,6 @@
 """Verify custom service trust independently of proxy environment variables."""
 
+import asyncio
 import datetime
 import ipaddress
 import ssl
@@ -11,7 +12,9 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from platform_core.http_client import service_tls_context
+from platform_core.http_client import (
+    ServiceTransportPool, correlation_id_var, service_tls_context,
+)
 
 
 def test_service_bundle_checks_identity_and_chain(tmp_path, monkeypatch):
@@ -37,9 +40,16 @@ def test_service_bundle_checks_identity_and_chain(tmp_path, monkeypatch):
     server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_context.load_cert_chain(bundle, private)
 
+    requests = []
+
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self):
+            requests.append((self.client_address, self.headers))
             self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.send_header("Set-Cookie", "session=first; Secure; Path=/")
             self.end_headers()
 
     monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
@@ -51,8 +61,33 @@ def test_service_bundle_checks_identity_and_chain(tmp_path, monkeypatch):
             url = f"https://127.0.0.1:{server.server_port}/"
             with httpx.Client(verify=service_tls_context(), trust_env=False) as client:
                 assert client.get(url).status_code == 200
+            # Force a fresh TLS handshake for the negative SNI check.
+            with httpx.Client(verify=service_tls_context(), trust_env=False) as client:
                 with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
                     client.get(url, extensions={"sni_hostname": "wrong.invalid"})
+            requests.clear()
+
+            async def exercise():
+                pool = ServiceTransportPool()
+                assert pool.borrow() is None
+                async with pool.lifespan():
+                    for identity in ("first", "second"):
+                        token = correlation_id_var.set(identity)
+                        try:
+                            async with pool.client() as client:
+                                result = await client.get(url, headers={"Authorization": f"Bearer {identity}"})
+                                assert result.status_code == 200
+                        finally:
+                            correlation_id_var.reset(token)
+                assert pool.borrow() is None
+
+            asyncio.run(exercise())
+            first, second = requests
+            assert first[0] == second[0]  # Same TCP connection, separate HTTP client state.
+            assert first[1]["X-Correlation-ID"] == "first"
+            assert second[1]["Authorization"] == "Bearer second"
+            assert second[1]["X-Correlation-ID"] == "second"
+            assert "Cookie" not in second[1]
             monkeypatch.delenv("SSL_CERT_FILE")
             with httpx.Client(verify=service_tls_context(), trust_env=False) as client:
                 with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
@@ -60,3 +95,31 @@ def test_service_bundle_checks_identity_and_chain(tmp_path, monkeypatch):
         finally:
             server.shutdown()
             thread.join(timeout=5)
+
+
+def test_pool_releases_slots_on_cancellation_and_bounds_wait():
+    async def exercise():
+        pool = ServiceTransportPool(max_operations=1)
+        entered = asyncio.Event()
+
+        async def hold():
+            async with pool.client():
+                entered.set()
+                await asyncio.Event().wait()
+
+        async with pool.lifespan():
+            holder = asyncio.create_task(hold())
+            await asyncio.wait_for(entered.wait(), 3)
+            try:
+                with pytest.raises(httpx.PoolTimeout):
+                    async with pool.client(timeout=0.01):
+                        pytest.fail("A second borrower entered a full pool")
+            finally:
+                holder.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await holder
+            async with pool.client(timeout=1) as client:
+                assert not client.is_closed
+        assert pool.borrow() is None
+
+    asyncio.run(exercise())

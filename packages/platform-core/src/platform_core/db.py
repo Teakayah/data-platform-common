@@ -6,8 +6,9 @@ import os
 import re
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import duckdb
 
@@ -121,6 +122,8 @@ class ReadOnlyDuckDBManager:
         self._conn: duckdb.DuckDBPyConnection | None = None
         self._watermark_iso: str | None = watermark_iso
         self._generation = 0
+        self._revision = 0
+        self._table_columns: dict[str, frozenset[str]] = {}
         if snapshot_path is not None:
             self.swap_snapshot(snapshot_path, watermark_iso=watermark_iso)
 
@@ -133,6 +136,12 @@ class ReadOnlyDuckDBManager:
     def watermark_iso(self) -> str | None:
         with self._lock:
             return self._watermark_iso
+
+    @property
+    def snapshot_version(self) -> tuple[int, int]:
+        """Return the durable generation and process-local connection revision."""
+        with self._lock:
+            return self._generation, self._revision
 
     def _read_metadata(self, conn: duckdb.DuckDBPyConnection, key: str) -> str | None:
         try:
@@ -169,6 +178,8 @@ class ReadOnlyDuckDBManager:
             self._path = resolved
             self._watermark_iso = detected_watermark
             self._generation = generation
+            self._revision += 1
+            self._table_columns.clear()
 
             if old_conn is not None:
                 old_conn.close()
@@ -217,6 +228,26 @@ class ReadOnlyDuckDBManager:
                 self._conn = None
                 self._path = None
                 self._generation = 0
+                self._revision += 1
+                self._table_columns.clear()
+
+    @contextmanager
+    def snapshot_read(self) -> Iterator[tuple[int, int]]:
+        """Pin the active connection and its version for a compound read."""
+        with self._lock:
+            yield self.snapshot_version
+
+    def table_columns(self, table: str) -> frozenset[str]:
+        """Return the active snapshot's columns, or an empty set for a missing table."""
+        q_table = _quote_ident(table)
+        with self._lock:
+            if table not in self._table_columns:
+                try:
+                    rows = self.query_dicts(f"DESCRIBE {q_table}")
+                except duckdb.CatalogException:
+                    rows = []
+                self._table_columns[table] = frozenset(row["column_name"] for row in rows)
+            return self._table_columns[table]
 
     def read_table_with_generation(self, table: str) -> tuple[list[dict[str, Any]], int]:
         """Capture a table and its snapshot generation under the same lock."""

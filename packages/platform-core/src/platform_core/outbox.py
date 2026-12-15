@@ -239,8 +239,21 @@ class WriteBehindStore:
         pk_value: str | None = None,
     ) -> list[dict[str, Any]]:
         """Merge snapshot rows with the latest overlay, optionally scoped to one primary key."""
-        _validate_ident(table)
         _validate_ident(pk_field)
+        overlay = self.read_overlay(table, snapshot_generation=snapshot_generation, pk_value=pk_value)
+        if pk_value is not None:
+            base_rows = [row for row in base_rows if str(row.get(pk_field)) == pk_value]
+        return self.merge_overlay(base_rows, pk_field, overlay)
+
+    def read_overlay(
+        self,
+        table: str,
+        *,
+        snapshot_generation: int,
+        pk_value: str | None = None,
+    ) -> dict[str, dict[str, Any] | None]:
+        """Read current rows and tombstones atomically with the snapshot generation floor."""
+        _validate_ident(table)
         with self.redis.pipeline(transaction=True) as pipe:
             pipe.get(self._snapshot_floor(table))
             if pk_value is None:
@@ -248,38 +261,60 @@ class WriteBehindStore:
             else:
                 pipe.hget(self.overlay_key(table), pk_value)
             floor, raw_overlay = pipe.execute()
-        if snapshot_generation < int(floor or 0):
-            raise SnapshotOutOfDate(f"Reload the snapshot before reading '{table}'.")
         if pk_value is not None:
-            base_rows = [row for row in base_rows if str(row.get(pk_field)) == pk_value]
             raw_overlay = {pk_value: raw_overlay} if raw_overlay is not None else {}
-        overlay_by_pk: dict[str, dict[str, Any]] = {
-            pk: json.loads(val) for pk, val in raw_overlay.items()
+        return self._decode_overlay(table, snapshot_generation, floor, raw_overlay)
+
+    def read_overlays(
+        self, tables: Sequence[str], *, snapshot_generation: int,
+    ) -> dict[str, dict[str, dict[str, Any] | None]]:
+        """Read related tables and their generation floors in one Redis transaction."""
+        with self.redis.pipeline(transaction=True) as pipe:
+            for table in tables:
+                _validate_ident(table)
+                pipe.get(self._snapshot_floor(table))
+                pipe.hgetall(self.overlay_key(table))
+            values = pipe.execute()
+        return {
+            table: self._decode_overlay(table, snapshot_generation, values[2 * i], values[2 * i + 1])
+            for i, table in enumerate(tables)
         }
 
+    @staticmethod
+    def _decode_overlay(
+        table: str, snapshot_generation: int, floor: str | None, raw_overlay: Mapping[str, str],
+    ) -> dict[str, dict[str, Any] | None]:
+        if snapshot_generation < int(floor or 0):
+            raise SnapshotOutOfDate(f"Reload the snapshot before reading '{table}'.")
+        overlay: dict[str, dict[str, Any] | None] = {}
+        for pk, value in raw_overlay.items():
+            row = json.loads(value)
+            overlay[pk] = None if row.get("_deleted") else {
+                key: val for key, val in row.items() if key not in _INTERNAL_FIELDS
+            }
+        return overlay
+
+    @staticmethod
+    def merge_overlay(
+        base_rows: Sequence[Mapping[str, Any]],
+        pk_field: str,
+        overlay_by_pk: Mapping[str, dict[str, Any] | None],
+    ) -> list[dict[str, Any]]:
+        """Apply replacements and tombstones while retaining snapshot row multiplicity."""
+        _validate_ident(pk_field)
         merged: list[dict[str, Any]] = []
         seen_pks: set[str] = set()
 
         for base_row in base_rows:
-            row_dict = dict(base_row)
-            pk_val = str(row_dict.get(pk_field, ""))
+            pk_val = str(base_row.get(pk_field, ""))
             seen_pks.add(pk_val)
-            overlay_row = overlay_by_pk.get(pk_val)
-            if overlay_row is None:
-                merged.append(row_dict)
-                continue
-            if overlay_row.get("_deleted"):
-                continue
-            merged.append(
-                {k: v for k, v in overlay_row.items() if k not in _INTERNAL_FIELDS}
-            )
+            row = overlay_by_pk.get(pk_val, base_row)
+            if row is not None:
+                merged.append(dict(row))
 
         for pk_val, overlay_row in overlay_by_pk.items():
-            if pk_val in seen_pks or overlay_row.get("_deleted"):
-                continue
-            merged.append(
-                {k: v for k, v in overlay_row.items() if k not in _INTERNAL_FIELDS}
-            )
+            if pk_val not in seen_pks and overlay_row is not None:
+                merged.append(dict(overlay_row))
 
         return merged
 
