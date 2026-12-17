@@ -67,7 +67,7 @@ jobs:
   python-ci:
     runs-on: ubuntu-latest
     env:
-      APP_ROOT: ${{ inputs.platform-common-repository != '' && 'app/' || '' }}
+      TEST_EVIDENCE_DIR: ${{ runner.temp }}/python-test-evidence
       COMMON_SOURCE: ${{ inputs.platform-common-repository != '' && format('{0}/data-platform-common', github.workspace) || '' }}
       CONSTRAINTS: ${{ inputs.constraints-file }}
       REQUIREMENTS: ${{ inputs.requirements-file }}
@@ -188,11 +188,14 @@ jobs:
           import os
           import shlex
           import sys
+          from pathlib import Path
 
+          evidence = Path(os.environ["TEST_EVIDENCE_DIR"])
+          evidence.mkdir(parents=True, exist_ok=True)
           args = shlex.split(os.environ["PYTEST_ARGS"])
           os.execv(sys.executable, [
-              sys.executable, "-m", "pytest", "--junitxml=junit.xml",
-              "--cov", "--cov-report=xml:coverage.xml", *args,
+              sys.executable, "-m", "pytest", f"--junitxml={evidence / 'junit.xml'}",
+              "--cov", f"--cov-report=xml:{evidence / 'coverage.xml'}", *args,
           ])
           PY
 
@@ -205,6 +208,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: python-test-evidence
-          path: |
-            ${{ env.APP_ROOT }}${{ inputs.working-directory }}/junit.xml
-            ${{ env.APP_ROOT }}${{ inputs.working-directory }}/coverage.xml
+          path: ${{ env.TEST_EVIDENCE_DIR }}
+          if-no-files-found: warn
