@@ -67,7 +67,6 @@ jobs:
   python-ci:
     runs-on: ubuntu-latest
     env:
-      TEST_EVIDENCE_DIR: ${{ runner.temp }}/python-test-evidence
       COMMON_SOURCE: ${{ inputs.platform-common-repository != '' && format('{0}/data-platform-common', github.workspace) || '' }}
       CONSTRAINTS: ${{ inputs.constraints-file }}
       REQUIREMENTS: ${{ inputs.requirements-file }}
@@ -183,6 +182,7 @@ jobs:
       - name: Run pytest suite
         env:
           PYTEST_ARGS: ${{ inputs.pytest-args }}
+          TEST_EVIDENCE_DIR: ${{ runner.temp }}/python-test-evidence
         run: |
           python - <<'PY'
           import os
@@ -208,5 +208,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: python-test-evidence
-          path: ${{ env.TEST_EVIDENCE_DIR }}
+          path: ${{ runner.temp }}/python-test-evidence
           if-no-files-found: warn
